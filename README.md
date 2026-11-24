@@ -238,7 +238,7 @@ them during reconstruction. The budget is a target, not a hard RSS limit:
 
 - The output is identical, row for row, to an unlimited run. Only the time and the disk traffic change.
 - The spill directory must be on disk. **A RAM-backed `/tmp` (tmpfs, common on desktop Linux) defeats the budget**: spilled data written there still occupies memory. Check with `df -T /tmp`; if the type is `tmpfs`, pass `--spill-dir` pointing at a real file system.
-- Expect to need free disk space on the order of the decompressed log size. A warning is logged when the spill file system looks too small.
+- Spill runs are zstd-compressed; on a 544-PE ChaNGa trace they take about a tenth of the space of the records they hold. The warning logged when the spill file system looks small still assumes the decompressed log size, so it overstates the need.
 - Instance identities, open processing and user-event pairing state, step
   aggregates and output buffers remain resident. Startup refuses a budget below
   the estimated output buffers plus 64 MiB. If resident state prevents meeting

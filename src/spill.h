@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include <zstd.h>
 
 namespace charmvz {
 
@@ -133,7 +134,9 @@ private:
 };
 
 // One run file: a 24-byte header (magic, format version, record type id,
-// record count) followed by the records as their RunCodec wrote them.
+// record count) followed by one zstd frame holding the records as their
+// RunCodec wrote them. Sorted records compress about tenfold, and without
+// compression the runs of a large trace outgrow the decompressed logs.
 class RunWriter {
 public:
   RunWriter(std::filesystem::path path, uint32_t type_id,
@@ -149,16 +152,18 @@ public:
   void put_bytes(const void *data, std::size_t size);
   void end_record() { ++count_; }
   // Flushes, writes the record count into the header and closes the file.
-  // Returns the file's size.
+  // Returns the file's size on disk.
   auto finish() -> uint64_t;
 
 private:
-  void flush();
+  void flush(bool end_frame);
 
   std::filesystem::path path_;
   SpillContext &context_;
   int fd_ = -1;
+  ZSTD_CCtx *compressor_ = nullptr;
   std::vector<char> buffer_;
+  std::vector<char> compressed_;
   std::size_t used_ = 0;
   uint64_t count_ = 0;
   uint64_t size_ = 0;
@@ -195,6 +200,12 @@ private:
   std::filesystem::path path_;
   bool remove_at_end_;
   int fd_ = -1;
+  ZSTD_DCtx *decompressor_ = nullptr;
+  std::vector<char> compressed_;
+  std::size_t compressed_pos_ = 0;
+  std::size_t compressed_end_ = 0;
+  // A frame has been entered and not yet decoded to its end.
+  bool frame_open_ = false;
   std::vector<char> buffer_;
   std::size_t pos_ = 0;
   std::size_t end_ = 0;

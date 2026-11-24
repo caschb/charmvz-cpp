@@ -18,6 +18,9 @@ deps += dependency('CLI11', version: '>=2.5.0', required: true, include_type: 's
 z_dep = dependency('zlib', required: true, include_type: 'system')
 deps += z_dep
 
+# spill runs are zstd-compressed
+deps += dependency('libzstd', required: true, include_type: 'system')
+
 # add zstr as a CMake-based subproject
 cmake = import('cmake')
 zstr_sub = cmake.subproject('zstr')
