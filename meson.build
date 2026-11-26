@@ -68,6 +68,21 @@ executable(
     dependencies: deps,
 )
 
+# The message verifier shares no code with the converter: it must not be able
+# to inherit a defect from the parser or the reconstruction it checks.
+charmvz_verify_lib = static_library(
+    'charmvz_verify',
+    'src/verify/message_verifier.cpp',
+    dependencies: [arrow_dep, parquet_dep, z_dep, dependency('libzstd'), dependency('threads')],
+)
+
+executable(
+    'charmvz-verify-messages',
+    'src/verify/main.cpp',
+    link_with: charmvz_verify_lib,
+    dependencies: deps + dependency('threads'),
+)
+
 # Tests are skipped when Catch2 is not installed, so a plain build never
 # requires it.
 if catch2_dep.found()
@@ -86,4 +101,15 @@ if catch2_dep.found()
             timeout: 180,
         )
     endforeach
+    test(
+        'message_verifier',
+        executable(
+            'test_message_verifier',
+            'tests/test_message_verifier.cpp',
+            link_with: [charmvz_lib, charmvz_verify_lib],
+            include_directories: include_directories('src', 'src/verify', 'tests'),
+            dependencies: test_deps,
+        ),
+        timeout: 180,
+    )
 endif

@@ -385,6 +385,60 @@ Check identity uniqueness where the schema defines it, PE and step coverage,
 and domain-row coverage before interpreting a join. Matched user-event brackets
 produce one row per pair, while the reference counts endpoint records.
 
+### Message reconstruction against the raw logs
+
+The aggregate comparison above cannot tell whether an individual message row is
+right. `charmvz-verify-messages`, built alongside the converter, re-derives
+`message.parquet` from the raw trace and compares the two row by row:
+
+``` bash
+./builddir-rel/charmvz-verify-messages -l <trace_dir> -t <output_dir> \
+    -r report.json --scratch-dir <dir_on_disk> --scratch-limit 8G -j 2
+```
+
+It exits 0 when the table agrees with the logs, 1 when it does not and 2 when
+the inputs cannot be verified. It shares no code with the converter
+([src/verify/](src/verify/)): it reads the `.sts`, `.projrc` and log records
+itself and applies the receiver rules of the
+[reconstruction contract](../notes/reconstruction-contract.md) a second time.
+
+What it establishes:
+
+- **Field-level correspondence.** For every source PE, the multiset of table
+  rows equals the multiset of rows the raw `CREATION`, `CREATION_BCAST` and
+  `CREATION_MULTICAST` records of that PE's log require: entry method, message
+  type, length, send time, send-to-enqueue interval, enqueue time, broadcast
+  flag and fan-out, and one row per destination. No row is missing and none is
+  left over.
+- **Receiver eligibility.** Every destination and every receiver-derived value
+  (`dst_pe`, `recv_time_us`, `exec_start_time_us`, `enqueue_to_exec_us`,
+  `end_to_end_us`) is the one the contract derives from the raw
+  `BEGIN_PROCESSING` records: same `(src_pe, event)` and entry method, not
+  started before the creation on the sending PE, the earliest record of a
+  thread-resume group, NULL where several receivers cannot be told apart, and
+  no cross-PE difference without a clock reference. A receiver that merely
+  exists in `execution.parquet` does not pass.
+- `message_id` is unique.
+
+The report counts rows by kind (resolved, ambiguous destination, no receiver,
+broadcast), lists per-source-PE creation totals, and describes the first
+disagreeing rows together with the raw records of their event.
+
+It makes two streaming passes over the logs. The first partitions every
+`BEGIN_PROCESSING` by the source PE it names into one unnamed, zstd-compressed
+scratch file (about 2 bytes per record on ChaNGa traces); the second handles
+one source PE at a time. The table's row order is not assumed: a table grouped
+by `src_pe` is read in place, any other is partitioned into the same scratch
+file first. One source PE's creations, receivers and rows are held in memory at
+once, which bounds the trace it can check by its busiest PE rather than its
+size.
+
+Not covered: the other twelve tables, whether the contract itself is the right
+reading of the runtime, and physical delivery (a resolved row is the receiver
+the contract selects, not proof of which execution consumed the message). Two
+candidates that tie on start time but differ in receive time are counted in the
+report rather than checked against a preferred one.
+
 ## Contributing
 
 ``` bash
