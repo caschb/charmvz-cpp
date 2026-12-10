@@ -99,8 +99,8 @@ def connect() -> duckdb.DuckDBPyConnection:
     Spilled data goes where polars' does (``POLARS_TEMP_DIR``, else the
     system temporary directory) rather than to DuckDB's default, a ``.tmp``
     directory in the working directory. ``CHARMVZ_DUCKDB_THREADS`` and
-    ``CHARMVZ_DUCKDB_MEMORY_LIMIT`` override DuckDB's defaults of every core
-    and 80% of the memory available to the process (it reads the cgroup).
+    ``CHARMVZ_DUCKDB_MEMORY_LIMIT`` override the defaults of every core and
+    40% of the memory available to the process (DuckDB reads the cgroup).
     """
     con = duckdb.connect()
     # No query here depends on the order rows come out of a scan, and
@@ -115,6 +115,15 @@ def connect() -> duckdb.DuckDBPyConnection:
         con.execute(f"SET threads = {int(os.environ[_THREADS_VAR])}")
     if _MEMORY_VAR in os.environ:
         con.execute(f"SET memory_limit = {quote(os.environ[_MEMORY_VAR])}")
+    else:
+        # DuckDB's default assumes it owns the process: 80% of the memory
+        # available, cgroup limit included. Here it shares the process with
+        # polars, numpy and matplotlib (about 350 MiB before any query), and
+        # under a 1 GiB limit that default had the Noise Miner OOM-killed.
+        (detected,) = con.execute("SELECT current_setting('memory_limit')").fetchone()
+        number, unit = detected.split()
+        mib = float(number) * {"KiB": 1 / 1024, "MiB": 1, "GiB": 1024, "TiB": 1024**2}[unit]
+        con.execute(f"SET memory_limit = '{max(1, int(mib / 2))}MiB'")
     return con
 
 
