@@ -132,7 +132,7 @@ the smaller trace).
 The `tools/compare_dumps.py` comparison found every table and every plotted
 value equal between the polars-only implementation and this one (whole numbers
 exactly, other floats within a relative 1e-9) on both traces above and on an
-80-PE, 4.8M-execution LeanMD trace. The one difference is deliberate:
+20-PE, 21.1M-execution LeanMD trace. The one difference is deliberate:
 `extrema_analysis(attribute="active_entry_methods")` now orders PEs that tie
 by PE id, where the order used to change from run to run.
 
