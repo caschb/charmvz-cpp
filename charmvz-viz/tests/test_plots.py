@@ -86,6 +86,23 @@ class TestCommPerPESmoke:
         assert isinstance(fig, plt.Figure)
         plt.close(fig)
 
+    def test_sent_bytes_past_int32(self, tiny_trace) -> None:
+        import polars as pl
+
+        from charmvz_vis.plots.comm_per_pe import comm_per_pe
+
+        path = tiny_trace / "message.parquet"
+        messages = pl.read_parquet(path)
+        big = 2_000_000_000
+        messages.with_columns(pl.lit(big, dtype=pl.Int32).alias("msg_len")).write_parquet(path)
+        per_pe = messages.group_by("src_pe").len().sort("src_pe")
+        assert per_pe["len"].max() > 1, "fixture no longer has two messages from one PE"
+
+        fig = comm_per_pe(TraceDataset(tiny_trace), metric="sent_bytes")
+        heights = [bar.get_height() for bar in fig.axes[0].patches]
+        plt.close(fig)
+        assert heights == [n * big for n in per_pe["len"].to_list()]
+
 
 class TestExtremaSmoke:
     """Smoke tests for extrema_analysis."""

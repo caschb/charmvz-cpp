@@ -91,7 +91,9 @@ def comm_per_pe(
     else:
         agg_df = collect(
             msg_lf.group_by(pe_col)
-            .agg(pl.col("msg_len").sum().alias("value"))
+            # msg_len is Int32 and polars sums it in Int32, wrapping silently
+            # once a PE has moved 2 GiB.
+            .agg(pl.col("msg_len").cast(pl.Int64).sum().alias("value"))
         )
         y_label = "Bytes"
 
