@@ -1,24 +1,46 @@
 """Execution policy for every query the package runs.
 
-Every ``collect`` in the package goes through :func:`collect`, so the whole
-package runs on the streaming engine regardless of ``POLARS_ENGINE_AFFINITY``
-or any ``pl.Config`` the caller has set. The in-memory engine materialises the
-full filtered scan before aggregating, which on a multi-gigabyte trace is the
+Two engines run the queries. DuckDB runs the aggregations that scan the whole
+of ``execution`` or ``message`` (:func:`run`): on those it needs about a third
+of the time and half the memory of polars' streaming engine. Polars runs
+everything else, and its frames are what the package hands to callers.
+
+Every polars ``collect`` goes through :func:`collect`, so that side runs on
+the streaming engine regardless of ``POLARS_ENGINE_AFFINITY`` or any
+``pl.Config`` the caller has set. The in-memory engine materialises the full
+filtered scan before aggregating, which on a multi-gigabyte trace is the
 difference between a few hundred MiB and an OOM kill.
 
 The streaming engine's working set is roughly ``threads x prefetched row
 groups x projected row-group bytes`` plus the aggregate being built. The
 thread pool is fixed when polars is imported, so ``POLARS_MAX_THREADS`` is the
 caller's lever; :func:`bounded_scan` is the package's.
+
+Rules for SQL passed to :func:`run`:
+
+- A CTE referenced more than once must be ``AS NOT MATERIALIZED``. DuckDB
+  otherwise materialises it, which for a CTE over ``execution`` is the whole
+  filtered table: 3 to 54 s at the memory limit against 0.5 s inlined, on an
+  88.5M-row trace.
+- ``sum`` of a BIGINT is a HUGEINT and ``count`` a BIGINT; cast them to the
+  type polars would have produced. A DOUBLE cast to an integer rounds, where
+  polars truncates: use ``trunc`` first.
+- ``sum`` over no non-null value is NULL, not polars' 0.
+- DuckDB's ``memory_limit`` is a target, not a bound: whole-table sorts,
+  window functions and ASOF joins have been OOM-killed under a cgroup limit
+  DuckDB had detected. Keep those to one PE at a time.
 """
 
 from __future__ import annotations
 
 import os
+import tempfile
 import threading
 from contextlib import contextmanager
-from typing import Iterator
+from pathlib import Path
+from typing import Iterator, Mapping, Sequence
 
+import duckdb
 import polars as pl
 
 # Polars re-reads this variable for every query, so it can be set around a
@@ -65,3 +87,100 @@ def collect(lf: pl.LazyFrame) -> pl.DataFrame:
     """Collect on the streaming engine with bounded prefetch."""
     with bounded_scan():
         return lf.collect(engine="streaming")
+
+
+_THREADS_VAR = "CHARMVZ_DUCKDB_THREADS"
+_MEMORY_VAR = "CHARMVZ_DUCKDB_MEMORY_LIMIT"
+
+
+def connect() -> duckdb.DuckDBPyConnection:
+    """An in-memory DuckDB connection configured for the package's queries.
+
+    Spilled data goes where polars' does (``POLARS_TEMP_DIR``, else the
+    system temporary directory) rather than to DuckDB's default, a ``.tmp``
+    directory in the working directory. ``CHARMVZ_DUCKDB_THREADS`` and
+    ``CHARMVZ_DUCKDB_MEMORY_LIMIT`` override DuckDB's defaults of every core
+    and 80% of the memory available to the process (it reads the cgroup).
+    """
+    con = duckdb.connect()
+    # No query here depends on the order rows come out of a scan, and
+    # preserving it makes DuckDB buffer rows it could otherwise stream.
+    con.execute("SET preserve_insertion_order = false")
+    # Functions that run several queries would otherwise parse the footer of
+    # execution.parquet (one entry per row group and column) once per query.
+    con.execute("SET parquet_metadata_cache = true")
+    temp_dir = os.environ.get("POLARS_TEMP_DIR") or tempfile.gettempdir()
+    con.execute(f"SET temp_directory = {quote(temp_dir)}")
+    if _THREADS_VAR in os.environ:
+        con.execute(f"SET threads = {int(os.environ[_THREADS_VAR])}")
+    if _MEMORY_VAR in os.environ:
+        con.execute(f"SET memory_limit = {quote(os.environ[_MEMORY_VAR])}")
+    return con
+
+
+def run(
+    con: duckdb.DuckDBPyConnection,
+    sql: str,
+    params: Mapping[str, object] | None = None,
+    frames: Mapping[str, pl.DataFrame] | None = None,
+) -> pl.DataFrame:
+    """Run ``sql`` and return the result as a polars frame.
+
+    ``params`` are bound to ``$name`` placeholders; pass floats this way, a
+    decimal literal is not guaranteed to round to the same double. ``frames``
+    are visible to this query under their keys. Each call uses its own
+    cursor, so a connection can serve several threads.
+    """
+    cursor = con.cursor()
+    try:
+        for name, frame in (frames or {}).items():
+            cursor.register(name, frame.to_arrow())
+        return pl.from_arrow(cursor.sql(sql, params=dict(params or {})).to_arrow_table())
+    finally:
+        cursor.close()
+
+
+def quote(text: str | Path) -> str:
+    """``text`` as a SQL string literal."""
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def literal(value: int | float) -> str:
+    """A whole number as a SQL integer literal.
+
+    Times and PE ids are integers throughout the schema. Rejecting anything
+    else keeps a fractional bound from silently turning integer arithmetic
+    into floating point in one engine and not the other.
+    """
+    whole = int(value)
+    if whole != value:
+        raise ValueError(f"expected a whole number, got {value!r}")
+    return str(whole)
+
+
+def where(
+    pes: Sequence[int] | None = None,
+    time_range: tuple[int, int] | None = None,
+    pe_col: str = "pe_id",
+    start_col: str = "start_time_us",
+    end_col: str | None = "end_time_us",
+    extra: Sequence[str] = (),
+) -> str:
+    """A ``WHERE`` clause equal to :func:`charmvz_vis.filters.apply_filters`.
+
+    ``extra`` conditions are ANDed on. Returns an empty string when nothing
+    filters.
+    """
+    conditions = []
+    if pes is not None:
+        ids = ", ".join(literal(pe) for pe in pes)
+        conditions.append(f"{pe_col} IN ({ids})" if ids else "FALSE")
+    if time_range is not None:
+        t_start, t_end = literal(time_range[0]), literal(time_range[1])
+        conditions.append(f"{start_col} < {t_end}")
+        if end_col is not None:
+            conditions.append(f"({end_col} IS NULL OR {end_col} > {t_start})")
+        else:
+            conditions.append(f"{start_col} >= {t_start}")
+    conditions.extend(extra)
+    return "WHERE " + " AND ".join(conditions) if conditions else ""

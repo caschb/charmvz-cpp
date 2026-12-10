@@ -13,8 +13,8 @@ import numpy as np
 import polars as pl
 
 from ..colors import IDLE_COLOR, OTHER_COLOR
-from ..derived import attach_names, clipped_duration, compute_idle_spans, execution_rows
-from ..engine import collect
+from ..derived import attach_names, clipped_duration_sql, execution_sql, idle_sql
+from ..engine import run
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
@@ -51,14 +51,18 @@ def usage_profile(
     tr = time_range or ds.time_range_us
 
     # ── Per-(PE, EP) total duration ──────────────────────────────────────
-    pe_ep_agg = collect(
-        attach_names(
-            execution_rows(ds, pes=pes, time_range=tr)
-            .group_by("pe_id", "ep_id")
-            .agg(clipped_duration(tr).sum().alias("total_us")),
-            ds,
-            ep=True,
-        )
+    clipped = clipped_duration_sql(tr)
+    pe_ep_agg = attach_names(
+        run(
+            ds.con,
+            f"""
+            SELECT pe_id, ep_id, sum({clipped})::BIGINT AS total_us
+            FROM ({execution_sql(ds, pes, tr, "pe_id, ep_id, start_time_us, end_time_us")})
+            GROUP BY pe_id, ep_id
+            """,
+        ),
+        ds,
+        ep=True,
     )
 
     # ── Identify top-N EPs globally ──────────────────────────────────────
@@ -92,9 +96,12 @@ def usage_profile(
     # ── Idle time per PE ─────────────────────────────────────────────────
     idle_row = np.zeros(n_pes)
     if show_idle:
-        idles = compute_idle_spans(ds, pes=pes, time_range=tr)
-        idle_agg = collect(
-            idles.group_by("pe_id").agg(clipped_duration(tr).sum().alias("idle_us"))
+        idle_agg = run(
+            ds.con,
+            f"""
+            SELECT pe_id, sum({clipped})::BIGINT AS idle_us
+            FROM ({idle_sql(ds, pes, tr, "pe_id, start_time_us, end_time_us")}) GROUP BY pe_id
+            """,
         )
         for row in idle_agg.iter_rows(named=True):
             if row["pe_id"] in pe_positions:

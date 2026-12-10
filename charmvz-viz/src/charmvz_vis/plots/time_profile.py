@@ -13,7 +13,7 @@ import numpy as np
 import polars as pl
 
 from ..colors import IDLE_COLOR, OTHER_COLOR
-from ..derived import attach_names, bin_loads, compute_idle_spans, execution_rows
+from ..derived import attach_names, bin_loads, execution_sql, idle_sql
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
@@ -55,7 +55,11 @@ def time_profile(
     # ── Compute per-(bin, ep_id) busy time ───────────────────────────────
     ep_bin_agg = attach_names(
         bin_loads(
-            execution_rows(ds, pes=pes, time_range=tr), bin_width_us, tr, ["ep_id"]
+            ds.con,
+            execution_sql(ds, pes, tr, "ep_id, start_time_us, end_time_us"),
+            bin_width_us,
+            tr,
+            ["ep_id"],
         ).rename({"load_us": "total_us"}),
         ds,
         ep=True,
@@ -95,8 +99,8 @@ def time_profile(
     # ── Idle time per bin ────────────────────────────────────────────────
     idle_row = np.zeros(len(bin_starts))
     if show_idle:
-        idles = compute_idle_spans(ds, pes=pes, time_range=tr)
-        idle_agg = bin_loads(idles, bin_width_us, tr, []).rename({"load_us": "idle_us"})
+        idles = idle_sql(ds, pes, tr, "start_time_us, end_time_us")
+        idle_agg = bin_loads(ds.con, idles, bin_width_us, tr, []).rename({"load_us": "idle_us"})
         for row in idle_agg.iter_rows(named=True):
             bin_idx = (row["bin_start"] - t_start) // bin_width_us
             if 0 <= bin_idx < len(bin_starts):

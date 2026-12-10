@@ -15,8 +15,8 @@
 # machine without much headroom over LIMIT could push each other out.
 #
 # POLARS_MAX_THREADS is honoured and reported on every line. Refuses to run
-# when polars' temporary directory (POLARS_TEMP_DIR, else TMPDIR, else /tmp)
-# is a tmpfs: anything spilled there is charged to memory.
+# when the directory polars and DuckDB spill to (POLARS_TEMP_DIR, else TMPDIR,
+# else /tmp) is a tmpfs: anything spilled there is charged to memory.
 #
 # A line reads "NAME ok ... oom_kills=0" on success and
 # "NAME FAILED rc=N oom_kills=N: <last stderr line>" otherwise. The exit
@@ -39,7 +39,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 tmp=${POLARS_TEMP_DIR:-${TMPDIR:-/tmp}}
 if [ "$(stat -f -c %T "$tmp")" = tmpfs ]; then
-  echo "error: polars temp dir $tmp is on tmpfs; set POLARS_TEMP_DIR to a directory on disk" >&2
+  echo "error: temp dir $tmp is on tmpfs; set POLARS_TEMP_DIR to a directory on disk" >&2
   exit 2
 fi
 

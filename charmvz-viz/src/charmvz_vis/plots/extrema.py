@@ -9,11 +9,10 @@ from typing import TYPE_CHECKING, Literal, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
-import polars as pl
 
 from ..analysis.utilization import per_pe_utilization
-from ..derived import execution_rows
-from ..engine import collect
+from ..derived import execution_sql
+from ..engine import run
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
@@ -82,23 +81,25 @@ def extrema_analysis(
         values = ranked[col].to_numpy()
 
     elif attribute == "active_entry_methods":
-        spans = execution_rows(ds, pes=pes, time_range=tr)
-        agg = collect(
-            spans.group_by("pe_id")
-            .agg(pl.col("ep_id").n_unique().alias("n_eps"))
-            .sort("n_eps", descending=True)
-        )
+        agg = run(
+            ds.con,
+            f"""
+            SELECT pe_id, count(DISTINCT ep_id) AS n_eps
+            FROM ({execution_sql(ds, pes, tr, "pe_id, ep_id")}) GROUP BY pe_id
+            """,
+        ).sort(["n_eps", "pe_id"], descending=[True, False])
         pe_ids = agg["pe_id"].to_numpy()
         values = agg["n_eps"].to_numpy()
         col = "n_eps"
 
     elif attribute == "avg_grain_size":
-        spans = execution_rows(ds, pes=pes, time_range=tr)
-        agg = collect(
-            spans.group_by("pe_id")
-            .agg(pl.col("wall_duration_us").mean().alias("avg_dur"))
-            .sort("avg_dur", descending=True)
-        )
+        agg = run(
+            ds.con,
+            f"""
+            SELECT pe_id, avg(wall_duration_us) AS avg_dur
+            FROM ({execution_sql(ds, pes, tr, "pe_id, wall_duration_us")}) GROUP BY pe_id
+            """,
+        ).sort(["avg_dur", "pe_id"], descending=[True, False])
         pe_ids = agg["pe_id"].to_numpy()
         values = agg["avg_dur"].to_numpy()
         col = "avg_dur"

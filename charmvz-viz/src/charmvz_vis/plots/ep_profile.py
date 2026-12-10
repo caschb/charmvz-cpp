@@ -12,8 +12,8 @@ import matplotlib.pyplot as plt
 import polars as pl
 
 from ..colors import OTHER_COLOR
-from ..derived import attach_names, execution_rows
-from ..engine import collect
+from ..derived import attach_names, execution_sql
+from ..engine import run
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
@@ -49,15 +49,18 @@ def ep_profile(
     tr = time_range or ds.time_range_us
 
     # ── Aggregate total time per EP ──────────────────────────────────────
-    ep_agg = collect(
-        attach_names(
-            execution_rows(ds, pes=pes, time_range=tr)
-            .group_by("ep_id")
-            .agg(pl.col("wall_duration_us").sum().alias("total_us")),
-            ds,
-            ep=True,
-        ).sort(["total_us", "ep_id"], descending=[True, False])
-    )
+    # An entry method whose executions are all unfinished sums to 0, not NULL.
+    ep_agg = attach_names(
+        run(
+            ds.con,
+            f"""
+            SELECT ep_id, coalesce(sum(wall_duration_us), 0)::BIGINT AS total_us
+            FROM ({execution_sql(ds, pes, tr, "ep_id, wall_duration_us")}) GROUP BY ep_id
+            """,
+        ),
+        ds,
+        ep=True,
+    ).sort(["total_us", "ep_id"], descending=[True, False])
 
     grand_total = ep_agg["total_us"].sum() or 0
     fig, ax = plt.subplots(figsize=figsize)

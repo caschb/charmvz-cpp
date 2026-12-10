@@ -13,10 +13,13 @@ from typing import TYPE_CHECKING, Literal, Sequence, TypeVar
 import numpy as np
 import polars as pl
 
+from . import engine
 from .engine import collect
 from .filters import apply_filters
 
 if TYPE_CHECKING:
+    import duckdb
+
     from .dataset import TraceDataset
 
 
@@ -89,6 +92,38 @@ def execution_rows(
     return lf if columns is None else lf.select(columns)
 
 
+def execution_sql(
+    ds: TraceDataset,
+    pes: Sequence[int] | None = None,
+    time_range: tuple[int, int] | None = None,
+    columns: str = "*",
+    extra: Sequence[str] = (),
+) -> str:
+    """:func:`execution_rows` as a SQL query, for :func:`charmvz_vis.engine.run`."""
+    clause = engine.where(pes=pes, time_range=time_range, extra=extra)
+    return f"SELECT {columns} FROM {ds.sql_table('execution')} {clause}"
+
+
+def idle_sql(
+    ds: TraceDataset,
+    pes: Sequence[int] | None = None,
+    time_range: tuple[int, int] | None = None,
+    columns: str = "*",
+) -> str:
+    """:func:`compute_idle_spans` as a SQL query."""
+    clause = engine.where(pes=pes, time_range=time_range)
+    return f"SELECT {columns} FROM {ds.sql_table('idle_interval')} {clause}"
+
+
+def clipped_duration_sql(time_range: tuple[int, int]) -> str:
+    """SQL for the span time inside ``time_range``; an open span runs to its end."""
+    t_start, t_end = engine.literal(time_range[0]), engine.literal(time_range[1])
+    return (
+        f"greatest(least(coalesce(end_time_us, {t_end}), {t_end})"
+        f" - greatest(start_time_us, {t_start}), 0)"
+    )
+
+
 def distinct_pes(*frames: pl.LazyFrame) -> list[int]:
     """Sorted ``pe_id`` values occurring in any of ``frames``.
 
@@ -131,14 +166,6 @@ def attach_names(
         )
         lf = lf.join(cc_lf, on="collection_id", how="left").drop("collection_id")
     return collect(lf) if isinstance(frame, pl.DataFrame) else lf
-
-
-def clipped_duration(time_range: tuple[int, int]) -> pl.Expr:
-    """Span time inside ``time_range``; an open span runs to its end."""
-    return (
-        pl.min_horizontal(pl.col("end_time_us").fill_null(time_range[1]), pl.lit(time_range[1]))
-        - pl.max_horizontal(pl.col("start_time_us"), pl.lit(time_range[0]))
-    ).clip(lower_bound=0)
 
 
 def compute_idle_spans(
@@ -274,7 +301,8 @@ def bin_spans(
 
 
 def bin_loads(
-    spans: pl.LazyFrame,
+    con: duckdb.DuckDBPyConnection,
+    spans_sql: str,
     bin_width_us: int,
     time_range: tuple[int, int],
     keys: Sequence[str],
@@ -284,45 +312,52 @@ def bin_loads(
     """Busy time per ``keys`` and time bin, with :func:`bin_spans`' clipping.
 
     Equal to grouping ``bin_spans`` on ``keys`` and ``bin_start`` and summing
-    ``bin_contribution_us``, but in two sequential streaming passes rather
-    than one union of two concurrent scans. The first sums the spans that lie
-    in a single bin; the second splits the spans that cross a bin boundary,
-    of which there are at most ``total busy time / bin_width_us`` (2,941 of
-    88.5M in a 200-bin ChaNGa run). Very small bin widths make the second
-    pass large.
+    ``bin_contribution_us``. ``spans_sql`` is a query yielding ``keys`` and
+    the two time columns, for instance :func:`execution_sql`. Spans inside a
+    single bin are summed as they are; those crossing a bin boundary are
+    split first, and there are at most ``total busy time / bin_width_us`` of
+    them (2,941 of 88.5M in a 200-bin ChaNGa run). Very small bin widths make
+    that part large.
 
     Returns
     -------
     DataFrame with columns ``*keys``, ``bin_start``, ``load_us``.
     """
-    t_start = time_range[0]
-    bounded = _bin_bounds(
-        spans.select(*keys, start_col, end_col), bin_width_us, time_range, start_col, end_col
-    )
-    first, last = pl.col("_first_bin_idx"), pl.col("_last_bin_idx")
-
-    single = collect(
-        bounded.filter(first == last)
-        .group_by(*keys, first.alias("_bin_idx"))
-        .agg((pl.col("_clipped_end") - pl.col("_clipped_start")).sum().alias("load_us"))
-    )
-    multi = collect(
-        bounded.filter(first < last)
-        .with_columns(pl.int_ranges(first, last + 1).alias("_bin_idx"))
-        .explode("_bin_idx")
-        .group_by(*keys, "_bin_idx")
-        .agg(_bin_overlap(bin_width_us, t_start).sum().alias("load_us"))
-    )
-
-    return (
-        pl.concat([single, multi], how="vertical_relaxed")
-        .group_by(*keys, "_bin_idx")
-        .agg(pl.col("load_us").sum())
-        .select(
-            *keys,
-            (pl.col("_bin_idx") * bin_width_us + t_start).alias("bin_start"),
-            "load_us",
+    t_start, t_end = engine.literal(time_range[0]), engine.literal(time_range[1])
+    width = engine.literal(bin_width_us)
+    k = "".join(f"{key}, " for key in keys)
+    bin_start = f"_bin * {width} + {t_start}"
+    return engine.run(
+        con,
+        f"""
+        WITH clipped AS NOT MATERIALIZED (
+            SELECT {k}
+                   greatest({start_col}, {t_start}) AS _cs,
+                   least(coalesce({end_col}, {t_end}), {t_end}) AS _ce
+            FROM ({spans_sql})
+        ),
+        -- A span with _first > _last (zero length, on a bin boundary) falls
+        -- in no bin.
+        bounded AS NOT MATERIALIZED (
+            SELECT {k} _cs, _ce,
+                   (_cs - {t_start}) // {width} AS _first,
+                   greatest(_ce - {t_start} - 1, 0) // {width} AS _last
+            FROM clipped
+        ),
+        parts AS (
+            SELECT {k} _first AS _bin, _ce - _cs AS _load
+            FROM bounded WHERE _first = _last
+            UNION ALL
+            SELECT {k} _bin,
+                   greatest(least(_ce, {bin_start} + {width}) - greatest(_cs, {bin_start}), 0)
+            FROM (
+                SELECT {k} _cs, _ce, unnest(range(_first, _last + 1)) AS _bin
+                FROM bounded WHERE _first < _last
+            )
         )
+        SELECT {k} ({bin_start})::BIGINT AS bin_start, sum(_load)::BIGINT AS load_us
+        FROM parts GROUP BY ALL
+        """,
     )
 
 
@@ -347,12 +382,15 @@ def chare_duration_totals(
 ) -> pl.LazyFrame:
     """Total clipped execution time grouped by chare collection name."""
     tr = time_range or ds.time_range_us
-    per_ep = (
-        execution_rows(ds, pes=pes, time_range=tr)
-        .group_by("ep_id")
-        .agg(clipped_duration(tr).sum().alias("total_duration_us"))
+    per_ep = engine.run(
+        ds.con,
+        f"""
+        SELECT ep_id, sum({clipped_duration_sql(tr)})::BIGINT AS total_duration_us
+        FROM ({execution_sql(ds, pes, tr, "ep_id, start_time_us, end_time_us")})
+        GROUP BY ep_id
+        """,
     )
-    return _by_chare(per_ep, ds, []).sort("total_duration_us", descending=True)
+    return _by_chare(per_ep.lazy(), ds, []).sort("total_duration_us", descending=True)
 
 
 def chare_frequency_counts(
@@ -361,12 +399,15 @@ def chare_frequency_counts(
     time_range: tuple[int, int] | None = None,
 ) -> pl.LazyFrame:
     """Execution count grouped by chare collection name."""
-    per_ep = (
-        execution_rows(ds, pes=pes, time_range=time_range)
-        .group_by("ep_id")
-        .agg(pl.len().alias("execution_count"))
+    per_ep = engine.run(
+        ds.con,
+        f"""
+        SELECT ep_id, count(*)::UINTEGER AS execution_count
+        FROM ({execution_sql(ds, pes, time_range, "ep_id")})
+        GROUP BY ep_id
+        """,
     )
-    return _by_chare(per_ep, ds, []).sort("execution_count", descending=True)
+    return _by_chare(per_ep.lazy(), ds, []).sort("execution_count", descending=True)
 
 
 def chare_activity_matrix(
@@ -379,18 +420,21 @@ def chare_activity_matrix(
     """Per-(PE, chare) activity using total duration or execution count."""
     tr = time_range or ds.time_range_us
     if metric == "duration":
-        value_expr = clipped_duration(tr).sum().alias("activity")
+        value = f"sum({clipped_duration_sql(tr)})::BIGINT"
     elif metric == "frequency":
-        value_expr = pl.len().alias("activity")
+        value = "count(*)::UINTEGER"
     else:
         raise ValueError("metric must be 'duration' or 'frequency'")
 
-    per_ep = (
-        execution_rows(ds, pes=pes, time_range=tr)
-        .group_by("pe_id", "ep_id")
-        .agg(value_expr)
+    per_ep = engine.run(
+        ds.con,
+        f"""
+        SELECT pe_id, ep_id, {value} AS activity
+        FROM ({execution_sql(ds, pes, tr, "pe_id, ep_id, start_time_us, end_time_us")})
+        GROUP BY pe_id, ep_id
+        """,
     )
-    return _by_chare(per_ep, ds, ["pe_id"]).sort("pe_id", "chare_name")
+    return _by_chare(per_ep.lazy(), ds, ["pe_id"]).sort("pe_id", "chare_name")
 
 
 def pe_load_by_bin(
@@ -416,7 +460,11 @@ def pe_load_by_bin(
     )
 
     loads = bin_loads(
-        execution_rows(ds, pes=pes, time_range=tr), bin_width_us, tr, ["pe_id"]
+        ds.con,
+        execution_sql(ds, pes, tr, "pe_id, start_time_us, end_time_us"),
+        bin_width_us,
+        tr,
+        ["pe_id"],
     ).lazy()
 
     return (
@@ -680,7 +728,11 @@ def chare_load_by_bin(
         raise ValueError("bin_width_us must be positive")
     tr = time_range or ds.time_range_us
     per_ep = bin_loads(
-        execution_rows(ds, pes=pes, time_range=tr), bin_width_us, tr, ["pe_id", "ep_id"]
+        ds.con,
+        execution_sql(ds, pes, tr, "pe_id, ep_id, start_time_us, end_time_us"),
+        bin_width_us,
+        tr,
+        ["pe_id", "ep_id"],
     ).lazy()
     return _by_chare(per_ep, ds, ["pe_id", "bin_start"]).sort(
         "pe_id", "bin_start", "load_us", descending=[False, False, True]
@@ -688,9 +740,11 @@ def chare_load_by_bin(
 
 
 def _histogram(
-    values: pl.LazyFrame, n_bins: int, log_scale: bool
+    con: duckdb.DuckDBPyConnection, values_sql: str, n_bins: int, log_scale: bool
 ) -> tuple[np.ndarray, np.ndarray]:
     """``np.histogram`` of the column ``x`` without materialising the column.
+
+    ``values_sql`` is a query yielding a non-null DOUBLE column ``x``.
 
     Uniform bins follow numpy's own algorithm step for step: edges from
     ``np.linspace`` over ``[min, max]``, an arithmetic bin index, and one
@@ -703,13 +757,14 @@ def _histogram(
     Returns ``(edges, counts)``, both empty when no value qualifies. A log
     histogram with ``n_bins`` below 2 has no bins.
     """
-    x = pl.col("x")
     if log_scale:
-        values = values.filter(x > 0)
-    lo, hi = collect(values.select(x.min(), x.max().alias("hi"))).row(0)
+        values_sql = f"SELECT x FROM ({values_sql}) WHERE x > 0"
+    lo, hi = engine.run(con, f"SELECT min(x) AS lo, max(x) AS hi FROM ({values_sql})").row(0)
     if lo is None:
         return np.empty(0), np.empty(0, dtype=np.int64)
 
+    # Floats reach the query as bound parameters and a registered frame, never
+    # as literals, so the doubles compared against are numpy's own.
     if log_scale:
         edges = np.logspace(np.log10(lo), np.log10(hi), n_bins)
         n = len(edges) - 1
@@ -717,63 +772,77 @@ def _histogram(
             return edges, np.empty(0, dtype=np.int64)
         # Rounding in logspace can put the outer edges inside [min, max], and
         # numpy drops values outside the edges.
-        values = values.filter((x >= edges[0]) & (x <= edges[-1]))
-        log_lo, log_hi = np.log10(edges[0]), np.log10(edges[-1])
-        if log_hi > log_lo:
-            estimate = ((x.log10() - log_lo) / (log_hi - log_lo) * n).floor()
+        values_sql = f"SELECT x FROM ({values_sql}) WHERE x >= $first AND x <= $last"
+        params = {"first": float(edges[0]), "last": float(edges[-1])}
+        span = float(np.log10(edges[-1]) - np.log10(edges[0]))
+        if span > 0:
+            estimate = f"greatest(least(floor((log10(x) - $lo) / $span * {n}), {n - 1}), 0)"
+            estimate_params = {"lo": float(np.log10(edges[0])), "span": span}
         else:
-            estimate = pl.lit(n - 1)
-        estimate = estimate.cast(pl.Int64).clip(0, n - 1)
+            estimate, estimate_params = str(n - 1), {}
     else:
         if lo == hi:
             lo, hi = lo - 0.5, hi + 0.5
         edges = np.linspace(lo, hi, n_bins + 1)
         n = n_bins
-        estimate = ((x - lo) / (hi - lo) * n).cast(pl.Int64)
-        estimate = pl.when(estimate == n).then(n - 1).otherwise(estimate)
+        params = {}
+        estimate_params = {"lo": float(lo), "span": float(hi - lo)}
+        estimate = f"least(trunc((x - $lo) / $span * {n}), {n - 1})"
 
-    bounds = pl.LazyFrame(
+    bounds = pl.DataFrame(
         {"_k": np.arange(n, dtype=np.int64), "_lo": edges[:-1], "_hi": edges[1:]}
     )
-    k = pl.col("_k")
-    below = x < pl.col("_lo")
-    above = ~below & (x >= pl.col("_hi")) & (k != n - 1)
-    binned = (
-        values.select("x", estimate.alias("_k"))
-        .join(bounds, on="_k", how="left")
-        .select("x", (k - below.cast(pl.Int64) + above.cast(pl.Int64)).alias("_k"))
-    )
+    corrected = f"""
+        SELECT x,
+               e._k - (x < b._lo)::BIGINT
+                    + (x >= b._lo AND x >= b._hi AND e._k <> {n - 1})::BIGINT AS _k
+        FROM (SELECT x, ({estimate})::BIGINT AS _k FROM ({values_sql})) e
+        LEFT JOIN _bounds b ON e._k = b._k
+    """
     if log_scale:
-        last_closed = (k == n - 1) & (x <= pl.col("_hi"))
-        inside = (x >= pl.col("_lo")) & ((x < pl.col("_hi")) | last_closed)
-        binned = binned.join(bounds, on="_k", how="left").with_columns(
-            (~inside).alias("_outside")
-        )
-        agg = [pl.len().alias("count"), pl.col("_outside").sum()]
+        # A bin is closed on the right only when it is the last one.
+        query = f"""
+            SELECT c._k, count(*) AS count,
+                   count(*) FILTER (
+                       b._k IS NULL OR x < b._lo
+                       OR NOT (x < b._hi OR (c._k = {n - 1} AND x <= b._hi))
+                   ) AS _outside
+            FROM ({corrected}) c LEFT JOIN _bounds b ON c._k = b._k
+            GROUP BY c._k
+        """
     else:
-        agg = [pl.len().alias("count")]
+        query = f"SELECT _k, count(*) AS count, 0 AS _outside FROM ({corrected}) GROUP BY _k"
 
-    per_bin = collect(binned.group_by("_k").agg(agg))
-    if log_scale and per_bin["_outside"].sum() > 0:
-        return edges, _counts_by_search(values, edges)
+    per_bin = engine.run(
+        con, query, params={**params, **estimate_params}, frames={"_bounds": bounds}
+    )
+    if per_bin["_outside"].sum() > 0:
+        return edges, _counts_by_search(con, values_sql, params, edges)
     counts = np.zeros(n, dtype=np.int64)
     counts[per_bin["_k"].to_numpy()] = per_bin["count"].to_numpy()
     return edges, counts
 
 
-def _counts_by_search(values: pl.LazyFrame, edges: np.ndarray) -> np.ndarray:
+def _counts_by_search(
+    con: duckdb.DuckDBPyConnection,
+    values_sql: str,
+    params: dict[str, float],
+    edges: np.ndarray,
+) -> np.ndarray:
     """np.histogram's counts for explicit ``edges``, by its own definition.
 
     numpy counts the values below each edge (at or below the last one) and
-    takes differences. Here that is one streaming pass with a sum per edge,
-    exact for any edges but ``len(edges)`` comparisons per value, so it is
-    only the fallback for edges the log-space estimate cannot resolve: a range
-    narrow enough that ``logspace`` repeats edges.
+    takes differences. Here that is one pass with a count per edge, exact for
+    any edges but ``len(edges)`` comparisons per value, so it is only the
+    fallback for edges the log-space estimate cannot resolve: a range narrow
+    enough that ``logspace`` repeats edges.
     """
-    x = pl.col("x")
-    below = [(x < edge).sum().alias(f"_{i}") for i, edge in enumerate(edges[:-1])]
-    below.append((x <= edges[-1]).sum().alias(f"_{len(edges) - 1}"))
-    return np.diff(np.asarray(collect(values.select(below)).row(0), dtype=np.int64))
+    last = len(edges) - 1
+    below = [f"count(*) FILTER (x < $e{i}) AS _{i}" for i in range(last)]
+    below.append(f"count(*) FILTER (x <= $e{last}) AS _{last}")
+    bound = {**params, **{f"e{i}": float(edge) for i, edge in enumerate(edges)}}
+    row = engine.run(con, f"SELECT {', '.join(below)} FROM ({values_sql})", params=bound).row(0)
+    return np.diff(np.asarray(row, dtype=np.int64))
 
 
 def duration_histogram(
@@ -790,11 +859,18 @@ def duration_histogram(
     log-spaced edges (one bin fewer). With ``log_scale`` only positive
     durations count.
     """
-    lf = execution_rows(ds, pes=pes, time_range=time_range or ds.time_range_us)
+    extra = ["wall_duration_us IS NOT NULL"]
     if ep_ids is not None:
-        lf = lf.filter(pl.col("ep_id").is_in(list(ep_ids)))
-    values = lf.select((pl.col("wall_duration_us") / 1000.0).alias("x")).drop_nulls()
-    return _histogram(values, n_bins, log_scale)
+        ids = ", ".join(engine.literal(ep) for ep in ep_ids)
+        extra.append(f"ep_id IN ({ids})" if ids else "FALSE")
+    values = execution_sql(
+        ds,
+        pes,
+        time_range or ds.time_range_us,
+        "wall_duration_us::DOUBLE / 1000::DOUBLE AS x",
+        extra,
+    )
+    return _histogram(ds.con, values, n_bins, log_scale)
 
 
 def message_size_histogram_counts(
@@ -809,13 +885,13 @@ def message_size_histogram_counts(
     Filters on the source PE and the send time, and bins like
     :func:`duration_histogram`.
     """
-    lf = apply_filters(
-        ds.message,
+    clause = engine.where(
         pes=pes,
         time_range=time_range or ds.time_range_us,
         pe_col="src_pe",
         start_col="send_time_us",
         end_col=None,
+        extra=["msg_len IS NOT NULL"],
     )
-    values = lf.select(pl.col("msg_len").cast(pl.Float64).alias("x")).drop_nulls()
-    return _histogram(values, n_bins, log_scale)
+    values = f"SELECT msg_len::DOUBLE AS x FROM {ds.sql_table('message')} {clause}"
+    return _histogram(ds.con, values, n_bins, log_scale)

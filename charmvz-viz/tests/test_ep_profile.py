@@ -8,14 +8,26 @@ import pytest
 from matplotlib.colors import to_rgba
 from matplotlib.patches import Wedge
 
+from charmvz_vis import engine
 from charmvz_vis.colors import OTHER_COLOR, EPColorMap
 from charmvz_vis.plots.ep_profile import ep_profile
 
 
+class FrameDataset(SimpleNamespace):
+    """Stand-in dataset whose tables are frames a test can replace."""
+
+    def sql_table(self, name):
+        # Written at query time, so it holds whatever the test last assigned.
+        path = self.dir / f'{name}.parquet'
+        getattr(self, name).collect().write_parquet(path)
+        return f'read_parquet({engine.quote(path)})'
+
+
 @pytest.fixture
-def profile_ds():
+def profile_ds(tmp_path):
     # Two tied methods, a tiny share, a zero duration, and a different PE.
-    ds = SimpleNamespace(
+    ds = FrameDataset(
+        dir=tmp_path, con=engine.connect(),
         time_range_us=(0, 100), ep_color_map=EPColorMap(range(6)),
         entry_method=pl.LazyFrame({'ep_id': list(range(6)),
             'name': ['dominant', 'B', 'A', 'tiny', 'zero', 'outside'],

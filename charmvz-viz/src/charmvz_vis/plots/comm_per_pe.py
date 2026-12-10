@@ -9,10 +9,8 @@ from typing import TYPE_CHECKING, Literal, Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
-import polars as pl
 
-from ..engine import collect
-from ..filters import apply_filters
+from ..engine import run, where
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
@@ -59,43 +57,37 @@ def comm_per_pe(
 
     if metric in ("sent_msgs", "sent_bytes"):
         # Source-side: filter messages by src_pe and send_time
-        msg_lf = apply_filters(
-            ds.message,
-            pes=pes,
-            time_range=tr,
-            pe_col="src_pe",
-            start_col="send_time_us",
-            end_col=None,
-        )
         pe_col = "src_pe"
+        clause = where(
+            pes=pes, time_range=tr, pe_col="src_pe", start_col="send_time_us", end_col=None
+        )
     else:
-        # Destination-side: filter by dst_pe and exec_start_time
-        msg_lf = apply_filters(
-            ds.message,
+        # Destination-side: filter by dst_pe and exec_start_time. A broadcast
+        # has a null dst_pe and is left out.
+        pe_col = "dst_pe"
+        clause = where(
             pes=pes,
             time_range=tr,
             pe_col="dst_pe",
             start_col="exec_start_time_us",
             end_col=None,
+            extra=["dst_pe IS NOT NULL"],
         )
-        # Exclude broadcasts (dst_pe is null)
-        msg_lf = msg_lf.filter(pl.col("dst_pe").is_not_null())
-        pe_col = "dst_pe"
 
     if metric in ("sent_msgs", "recv_msgs"):
-        agg_df = collect(
-            msg_lf.group_by(pe_col)
-            .agg(pl.len().alias("value"))
-        )
+        value = "count(*)"
         y_label = "Message count"
     else:
-        agg_df = collect(
-            msg_lf.group_by(pe_col)
-            # msg_len is Int32 and polars sums it in Int32, wrapping silently
-            # once a PE has moved 2 GiB.
-            .agg(pl.col("msg_len").cast(pl.Int64).sum().alias("value"))
-        )
+        # msg_len is an INTEGER; summed as one, a PE that moved 2 GiB overflows.
+        value = "coalesce(sum(msg_len::BIGINT), 0)::BIGINT"
         y_label = "Bytes"
+    agg_df = run(
+        ds.con,
+        f"""
+        SELECT {pe_col}, {value} AS value
+        FROM {ds.sql_table("message")} {clause} GROUP BY {pe_col}
+        """,
+    )
 
     if len(agg_df) == 0:
         fig, ax = plt.subplots(figsize=(10, 5))

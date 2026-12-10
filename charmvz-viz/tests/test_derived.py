@@ -6,7 +6,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from charmvz_vis import TraceDataset
+from charmvz_vis import TraceDataset, engine
 from charmvz_vis.analysis import load_imbalance_score, per_pe_utilization
 from charmvz_vis.derived import (
     _histogram,
@@ -17,6 +17,14 @@ from charmvz_vis.derived import (
     duration_histogram,
     percent_imbalance_by_bin,
 )
+
+
+def _connection_with(name: str, frame: pl.DataFrame):
+    """A connection holding ``frame`` as a table every cursor can see."""
+    con = engine.connect()
+    con.register("_frame", frame.to_arrow())
+    con.execute(f"CREATE TABLE {name} AS SELECT * FROM _frame")
+    return con
 
 
 class TestEntrySpans:
@@ -76,7 +84,7 @@ class TestMessageSpans:
 
 class TestBinLoads:
     def test_splits_spans_across_bins(self) -> None:
-        spans = pl.LazyFrame(
+        spans = pl.DataFrame(
             {
                 "pe_id": [0, 0, 1, 1, 1],
                 "start_time_us": [50, 120, 300, 450, -30],
@@ -84,7 +92,10 @@ class TestBinLoads:
             },
             schema={"pe_id": pl.Int32, "start_time_us": pl.Int64, "end_time_us": pl.Int64},
         )
-        loads = bin_loads(spans, 100, (0, 500), ["pe_id"]).sort("pe_id", "bin_start")
+        con = _connection_with("spans", spans)
+        loads = bin_loads(con, "SELECT * FROM spans", 100, (0, 500), ["pe_id"]).sort(
+            "pe_id", "bin_start"
+        )
         # 50..320 crosses three boundaries; 120..200 ends on one and stays in
         # bin 1; the zero-length span at 300 falls in no bin; the open span
         # runs to the window end; -30..40 is clipped at the window start.
@@ -96,6 +107,11 @@ class TestBinLoads:
             (1, 0, 40),
             (1, 400, 50),
         ]
+
+
+def _values_histogram(values, n_bins: int, log_scale: bool):
+    con = _connection_with("vals", pl.DataFrame({"x": values}, schema={"x": pl.Float64}))
+    return _histogram(con, "SELECT x FROM vals", n_bins, log_scale)
 
 
 class TestDurationHistogram:
@@ -130,7 +146,7 @@ class TestDurationHistogram:
             values, bins=edges if log_scale else n_bins
         )
 
-        edges, counts = _histogram(pl.LazyFrame({"x": values}), n_bins, log_scale)
+        edges, counts = _values_histogram(values, n_bins, log_scale)
         np.testing.assert_array_equal(edges, expected_edges)
         np.testing.assert_array_equal(counts, expected_counts)
 
@@ -148,7 +164,7 @@ class TestDurationHistogram:
         bins = np.logspace(np.log10(min(values)), np.log10(max(values)), n_bins)
         expected_counts, expected_edges = np.histogram(values, bins=bins)
 
-        edges, counts = _histogram(pl.LazyFrame({"x": values}), n_bins, log_scale=True)
+        edges, counts = _values_histogram(values, n_bins, log_scale=True)
         np.testing.assert_array_equal(edges, expected_edges)
         np.testing.assert_array_equal(counts, expected_counts)
 

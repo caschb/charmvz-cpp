@@ -30,8 +30,8 @@ from typing import TYPE_CHECKING, Sequence
 
 import polars as pl
 
-from ..derived import compute_idle_spans, distinct_pes, execution_rows
-from ..engine import collect
+from ..derived import compute_idle_spans, distinct_pes, execution_rows, execution_sql
+from ..engine import collect, literal, run
 
 if TYPE_CHECKING:
     from ..dataset import TraceDataset
@@ -62,77 +62,54 @@ _SUMMARY_SCHEMA: dict[str, pl.DataType] = {
 }
 
 
-def _exact_medians(counts: pl.DataFrame) -> pl.DataFrame:
-    """Per-EP median of ``wall_duration_us`` from ``(ep_id, value, _n)`` counts.
-
-    Equal to ``median()`` over the expanded values: the mean of the two middle
-    values, which are the same value for an odd count. A trace has few distinct
-    durations per entry method (19,799 pairs across 88.5M ChaNGa executions),
-    so this is a small table where ``median()`` over the executions is not a
-    streaming aggregate and has to hold them all.
-    """
-    # len() counts are UInt32, whose running sum wraps past 2**32 executions.
-    duration, n = pl.col("wall_duration_us"), pl.col("_n").cast(pl.Int64)
-    before, through = pl.col("_before"), pl.col("_through")
-
-    def value_at(position: pl.Expr) -> pl.Expr:
-        return duration.filter((before <= position) & (position < through)).first()
-
-    total = pl.col("_total")
-    return (
-        counts.sort("ep_id", "wall_duration_us")
-        .with_columns(
-            n.cum_sum().over("ep_id").alias("_through"),
-            n.sum().over("ep_id").alias("_total"),
-        )
-        .with_columns((pl.col("_through") - n).alias("_before"))
-        .group_by("ep_id")
-        .agg(
-            value_at((total - 1) // 2).alias("_lo"),
-            value_at(total // 2).alias("_hi"),
-        )
-        # Halved before adding: the sum of two durations can overflow, the sum
-        # of their halves cannot, and halving a float is exact.
-        .select("ep_id", (pl.col("_lo") / 2 + pl.col("_hi") / 2).alias("_median_us"))
-    )
-
-
 def _execution_candidates(
     ds: TraceDataset,
     pes: Sequence[int] | None,
     time_range: tuple[int, int],
     bin_width_us: int,
 ) -> pl.DataFrame:
-    """Executions running longer than the median for their own entry method."""
-    spans = execution_rows(
-        ds,
-        pes=pes,
-        time_range=time_range,
-        columns=["pe_id", "ep_id", "start_time_us", "wall_duration_us"],
-    )
+    """Executions running longer than the median for their own entry method.
 
-    # The median is taken per EP and across all PEs: noise is what makes one
-    # invocation differ from its own siblings, so the comparison has to be
-    # against the same entry method rather than against the trace at large.
-    counts = collect(
-        spans.filter(pl.col("wall_duration_us").is_not_null())
-        .group_by("ep_id", "wall_duration_us")
-        .agg(pl.len().alias("_n"))
-    )
-    medians = _exact_medians(counts)
+    The median is taken per EP and across all PEs: noise is what makes one
+    invocation differ from its own siblings, so the comparison has to be
+    against the same entry method rather than against the trace at large.
 
-    return collect(
-        spans.join(medians.lazy(), on="ep_id", how="left")
-        .with_columns(
-            (pl.col("wall_duration_us") - pl.col("_median_us")).alias("_noise_us"),
+    It is computed from per-duration counts rather than with ``median()``,
+    which has to hold every execution (and ran out of memory on a 235.7M-row
+    trace under 2 GiB). A trace has few distinct durations per entry method:
+    19,799 pairs across 88.5M ChaNGa executions. The median is the mean of
+    the two middle values, which are the same value for an odd count.
+    """
+    spans = execution_sql(ds, pes, time_range, "pe_id, ep_id, start_time_us, wall_duration_us")
+    return run(
+        ds.con,
+        f"""
+        WITH spans AS NOT MATERIALIZED ({spans}),
+        counts AS (
+            SELECT ep_id, wall_duration_us AS duration, count(*) AS n
+            FROM spans WHERE wall_duration_us IS NOT NULL GROUP BY ALL
+        ),
+        ranked AS (
+            SELECT ep_id, duration,
+                   sum(n) OVER (PARTITION BY ep_id ORDER BY duration) AS through,
+                   sum(n) OVER (PARTITION BY ep_id) AS total
+            FROM counts
+        ),
+        -- Halved before adding: the sum of two durations can overflow, the
+        -- sum of their halves cannot, and halving a float is exact.
+        medians AS (
+            SELECT ep_id,
+                   min(duration) FILTER (through > (total - 1) // 2) / 2
+                   + min(duration) FILTER (through > total // 2) / 2 AS median_us
+            FROM ranked GROUP BY ep_id
         )
-        .filter(pl.col("_noise_us") >= bin_width_us)
-        .select(
-            pl.lit("execution", dtype=pl.String).alias("kind"),
-            pl.col("pe_id"),
-            pl.col("start_time_us").alias("time_us"),
-            pl.col("_noise_us").cast(pl.Int64).alias("noise_us"),
-        )
+        SELECT 'execution' AS kind,
+               pe_id,
+               start_time_us AS time_us,
+               trunc(wall_duration_us - median_us)::BIGINT AS noise_us
+        FROM spans JOIN medians USING (ep_id)
+        WHERE wall_duration_us - median_us >= {literal(bin_width_us)}
+        """,
     )
 
 

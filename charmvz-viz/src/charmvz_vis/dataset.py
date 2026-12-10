@@ -12,11 +12,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Sequence
 
+import duckdb
 import polars as pl
 
 from . import derived
 from .colors import EPColorMap
-from .engine import collect
+from .engine import collect, connect, quote
 
 
 class TraceDataset:
@@ -79,6 +80,7 @@ class TraceDataset:
 
         # Lazy caches (populated on first access)
         self._tables: dict[str, pl.LazyFrame] = {}
+        self._con: duckdb.DuckDBPyConnection | None = None
         self._pe_info: dict[str, int | tuple[int, int]] | None = None
         self._ep_color_map: EPColorMap | None = None
 
@@ -97,6 +99,18 @@ class TraceDataset:
                 return None
             self._tables[name] = pl.scan_parquet(path)
         return self._tables[name]
+
+    @property
+    def con(self) -> duckdb.DuckDBPyConnection:
+        """DuckDB connection for :func:`charmvz_vis.engine.run`, opened on first use."""
+        if self._con is None:
+            self._con = connect()
+        return self._con
+
+    def sql_table(self, name: str) -> str:
+        """SQL table expression reading one entity table, for a ``FROM`` clause."""
+        filename = self._FILES.get(name) or self._OPTIONAL_FILES[name]
+        return f"read_parquet({quote(self.trace_dir / filename)})"
 
     def has_table(self, name: str) -> bool:
         """Whether an optional table is present in this trace directory."""
