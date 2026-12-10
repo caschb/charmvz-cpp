@@ -91,16 +91,19 @@ memory grows with the thread count rather than with the trace.
 
 Two engines run the queries (`charmvz_vis.engine`).
 
-- DuckDB runs the aggregations that scan the whole of `execution` or
-  `message`: binned loads, the sums and counts per PE, entry method and chare,
-  the histograms, and the Noise Miner's execution candidates. The functions
-  built on these take a half to a ninth of the time they did on polars'
-  streaming engine, and the binned timelines that were OOM-killed on the
-  larger trace now peak near 1250 MiB.
-- Polars runs everything else on its streaming engine
-  (`charmvz_vis.engine.collect`), whatever `POLARS_ENGINE_AFFINITY` or
-  `pl.Config` say, and its frames are what the package returns. The in-memory
-  engine materialises the whole filtered scan before aggregating.
+- DuckDB runs every query that scans `execution` or `message`: binned loads,
+  the sums and counts per PE, entry method and chare, the histograms, the
+  paper imbalance and the Noise Miner. These functions take between a ninth
+  and four fifths of the time they did on polars' streaming engine, and the
+  largest peak on the larger trace fell from an OOM kill to 1347 MiB.
+- Polars runs the rest on its streaming engine (`charmvz_vis.engine.collect`),
+  whatever `POLARS_ENGINE_AFFINITY` or `pl.Config` say: the small tables, the
+  work on aggregated results, and the lazy frames `TraceDataset` hands out.
+  Its frames are what the package returns. The in-memory engine materialises
+  the whole filtered scan before aggregating.
+- Queries run one at a time on the dataset's own DuckDB connection. A cursor
+  per query would allow concurrent callers, but each new cursor parses the
+  Parquet footers again: 160 ms a query against 25 ms on a 7 GB table.
 - Aggregations group executions by integer keys (`ep_id`, `pe_id`, bin
   index) and join entry-method and chare names onto the small result. A name
   string carried through a scan of every execution is enough to push a
@@ -136,8 +139,8 @@ allocator keeps after a query ends.
 |----|----|
 | `CHARMVZ_DUCKDB_THREADS` | DuckDB's thread count, every core by default. On the 235.7M-execution trace 8 threads instead of 32 took `per_pe_utilization` from 853 to 656 MiB and from 0.6 to 1.1 s |
 | `CHARMVZ_DUCKDB_MEMORY_LIMIT` | DuckDB's `memory_limit` (for example `1GB`), by default 80% of the memory available to the process, cgroup limit included. A target for its buffers, not a bound on the process |
-| `POLARS_MAX_THREADS` | Polars' thread pool size, fixed when polars is imported: a two-column aggregation over 88.5M rows peaked at 941 MiB with 32 threads, 475 with 8, 267 with 2 |
-| `POLARS_ROW_GROUP_PREFETCH_SIZE` | Row groups read ahead per polars scan. `charmvz_vis` sets it to 2 for the duration of each polars query unless it is already set (941 to 633 MiB in the same aggregation); 1 is no better. This changes `os.environ` for the whole process while a query runs |
+| `POLARS_MAX_THREADS` | Polars' thread pool size, fixed when polars is imported. It matters for a caller's own queries on the frames `TraceDataset` hands out: a two-column aggregation over 88.5M rows peaked at 941 MiB with 32 threads, 475 with 8, 267 with 2 |
+| `POLARS_ROW_GROUP_PREFETCH_SIZE` | Row groups read ahead per polars scan. `charmvz_vis` sets it to 2 for the duration of each of its own polars queries unless it is already set (941 to 633 MiB in the same aggregation); 1 is no better. This changes `os.environ` for the whole process while a query runs |
 | `POLARS_TEMP_DIR` | Where both engines spill; the system temporary directory when unset. Point it at a disk: data spilled to a tmpfs is charged to memory |
 | `_RJEM_MALLOC_CONF` | jemalloc settings for polars; only read when polars is imported. `dirty_decay_ms:0,muzzy_decay_ms:0` returns freed pages at once instead of keeping them for the next query, at some cost in time. Not set by the package |
 
@@ -147,9 +150,6 @@ allocator keeps after a query ends.
   `time_points_us` hold one PE's executions at a time (4.8M rows on the
   smaller trace). So does the paper imbalance with the default points when
   start times are so large that rounding makes neighbouring points coincide.
-- The paper imbalance is the function closest to the limit:
-  `timeline_with_paper_imbalance` peaked between 1843 and 2020 MiB over three
-  runs on the larger trace.
 - The Noise Miner's exact medians hold one row per distinct (entry method,
   duration) pair: 19,799 on the smaller trace, but a trace whose durations
   are nearly all distinct holds one per execution.
@@ -163,8 +163,8 @@ allocator keeps after a query ends.
   (and bins) by design.
 - DuckDB's memory limit does not bound whole-table sorts, window functions or
   ASOF joins: written that way, the idle-gap sweep and the explicit-point
-  imbalance were OOM-killed under a limit DuckDB had detected. New queries of
-  that shape should stay one PE at a time.
+  imbalance were OOM-killed under a limit DuckDB had detected, which is why
+  both run one PE at a time. New queries of that shape should do the same.
 
 ### Checking it
 
@@ -184,36 +184,38 @@ tools/constrained_viz.sh 2G /path/to/trace
 
 Wall time and anon peak (MiB) at 2G with 32 threads, one run each, polars
 1.39.3 alone ("before") against polars 1.39.3 with DuckDB 2.0.1 ("now").
-These measurements describe the tested traces and implementation; the
-resident-state limits above still apply.
+The explicit-points case has no earlier measurement. These measurements
+describe the tested traces and implementation; the resident-state limits above
+still apply.
 
 | Case | 88.5M: before | 88.5M: now | 235.7M: before | 235.7M: now |
 |---|---|---|---|---|
-| `per_pe_utilization` | 0.7 s / 694 | 0.3 s / 817 | 1.7 s / 801 | 0.6 s / 845 |
-| `per_interval_utilization` | 1.3 s / 947 | 0.5 s / 1058 | 3.5 s / 1182 | 1.3 s / 1157 |
-| `load_imbalance_score` | 0.7 s / 680 | 0.3 s / 800 | 1.7 s / 816 | 0.6 s / 847 |
-| `noise_miner` | 5.0 s / 1771 | 3.7 s / 1843 | 13.0 s / 2038 | 9.7 s / 1935 |
-| `noise_occurrences` | 4.5 s / 1841 | 3.7 s / 1849 | 12.7 s / 2037 | 10.2 s / 1946 |
-| `time_profile` | 1.6 s / 1416 | 0.6 s / 1096 | 4.1 s / 2032 | 1.4 s / 1208 |
-| `usage_profile` | 0.9 s / 802 | 0.4 s / 837 | 2.3 s / 1640 | 1.0 s / 902 |
-| `ep_profile` | 1.1 s / 688 | 0.2 s / 663 | 2.4 s / 837 | 0.5 s / 721 |
-| `execution_time_histogram` | 1.8 s / 924 | 0.5 s / 697 | 4.5 s / 1088 | 1.0 s / 741 |
-| `message_size_histogram` | 1.8 s / 665 | 0.4 s / 624 | 4.5 s / 704 | 0.5 s / 640 |
-| `comm_per_pe` | 0.8 s / 527 | 0.1 s / 508 | 2.1 s / 563 | 0.2 s / 521 |
-| `extrema_analysis` | 0.8 s / 668 | 0.3 s / 800 | 1.8 s / 827 | 0.7 s / 857 |
-| `noise_timeline` | 4.9 s / 1832 | 3.8 s / 1877 | 13.1 s / 2038 | 10.6 s / 1941 |
-| `memory_usage` | 0.0 s / 339 | 0.0 s / 350 | 0.1 s / 338 | 0.0 s / 354 |
-| `user_stats_over_time` | 0.1 s / 345 | 0.1 s / 359 | 0.1 s / 352 | 0.1 s / 363 |
-| `user_stats_per_pe` | 0.1 s / 341 | 0.1 s / 359 | 0.1 s / 347 | 0.1 s / 358 |
-| `chare_duration_comparison` | 1.5 s / 722 | 0.5 s / 805 | 3.9 s / 879 | 1.2 s / 858 |
-| `chare_frequency_comparison` | 1.2 s / 663 | 0.4 s / 805 | 2.9 s / 820 | 0.9 s / 874 |
-| `chare_activity_heatmap` | 0.8 s / 814 | 0.3 s / 852 | 2.1 s / 1653 | 0.7 s / 895 |
-| `timeline_overview` | 1.7 s / 1584 | 0.6 s / 1091 | OOM-killed | 1.5 s / 1256 |
-| `percent_imbalance` | 1.4 s / 948 | 0.6 s / 1074 | 3.5 s / 1185 | 1.3 s / 1162 |
-| `paper_percent_imbalance` | 1.8 s / 1481 | 2.0 s / 1478 | 4.7 s / 1835 | 4.4 s / 1840 |
-| `timeline_with_imbalance` | 3.0 s / 1570 | 1.1 s / 1077 | OOM-killed | 2.7 s / 1242 |
-| `timeline_with_paper_imbalance` | 3.5 s / 1656 | 2.6 s / 1989 | OOM-killed | 6.1 s / 2020 |
-| `time_profile`, PE 0, first 10% | 0.2 s / 555 | 0.2 s / 672 | 0.5 s / 666 | 0.4 s / 763 |
+| `per_pe_utilization` | 0.7 s / 694 | 0.3 s / 807 | 1.7 s / 801 | 0.5 s / 849 |
+| `per_interval_utilization` | 1.3 s / 947 | 0.4 s / 1009 | 3.5 s / 1182 | 1.1 s / 1030 |
+| `load_imbalance_score` | 0.7 s / 680 | 0.3 s / 785 | 1.7 s / 816 | 0.5 s / 871 |
+| `noise_miner` | 5.0 s / 1771 | 3.1 s / 1305 | 13.0 s / 2038 | 10.4 s / 1329 |
+| `noise_occurrences` | 4.5 s / 1841 | 3.2 s / 1296 | 12.7 s / 2037 | 10.4 s / 1347 |
+| `time_profile` | 1.6 s / 1416 | 0.5 s / 1024 | 4.1 s / 2032 | 1.2 s / 1028 |
+| `usage_profile` | 0.9 s / 802 | 0.4 s / 856 | 2.3 s / 1640 | 0.9 s / 890 |
+| `ep_profile` | 1.1 s / 688 | 0.2 s / 665 | 2.4 s / 837 | 0.4 s / 716 |
+| `execution_time_histogram` | 1.8 s / 924 | 0.4 s / 698 | 4.5 s / 1088 | 0.8 s / 736 |
+| `message_size_histogram` | 1.8 s / 665 | 0.3 s / 650 | 4.5 s / 704 | 0.4 s / 669 |
+| `comm_per_pe` | 0.8 s / 527 | 0.1 s / 508 | 2.1 s / 563 | 0.2 s / 528 |
+| `extrema_analysis` | 0.8 s / 668 | 0.3 s / 791 | 1.8 s / 827 | 0.6 s / 848 |
+| `noise_timeline` | 4.9 s / 1832 | 3.3 s / 1337 | 13.1 s / 2038 | 10.4 s / 1328 |
+| `memory_usage` | 0.0 s / 339 | 0.0 s / 351 | 0.1 s / 338 | 0.1 s / 349 |
+| `user_stats_over_time` | 0.1 s / 345 | 0.1 s / 355 | 0.1 s / 352 | 0.1 s / 362 |
+| `user_stats_per_pe` | 0.1 s / 341 | 0.1 s / 357 | 0.1 s / 347 | 0.1 s / 358 |
+| `chare_duration_comparison` | 1.5 s / 722 | 0.5 s / 828 | 3.9 s / 879 | 1.0 s / 854 |
+| `chare_frequency_comparison` | 1.2 s / 663 | 0.3 s / 801 | 2.9 s / 820 | 0.7 s / 857 |
+| `chare_activity_heatmap` | 0.8 s / 814 | 0.3 s / 856 | 2.1 s / 1653 | 0.7 s / 902 |
+| `timeline_overview` | 1.7 s / 1584 | 0.5 s / 1039 | OOM-killed | 1.2 s / 1090 |
+| `percent_imbalance` | 1.4 s / 948 | 0.5 s / 1014 | 3.5 s / 1185 | 1.1 s / 1020 |
+| `paper_percent_imbalance` | 1.8 s / 1481 | 0.3 s / 764 | 4.7 s / 1835 | 0.6 s / 804 |
+| `timeline_with_imbalance` | 3.0 s / 1570 | 0.9 s / 1047 | OOM-killed | 2.2 s / 1103 |
+| `timeline_with_paper_imbalance` | 3.5 s / 1656 | 0.7 s / 1034 | OOM-killed | 1.7 s / 1095 |
+| `time_profile`, PE 0, first 10% | 0.2 s / 555 | 0.1 s / 614 | 0.5 s / 666 | 0.2 s / 631 |
+| `paper_percent_imbalance`, explicit points | - | 1.1 s / 1193 | - | 4.0 s / 1066 |
 
 The baseline of about 350 MiB is the interpreter with polars, DuckDB, numpy
 and matplotlib loaded.

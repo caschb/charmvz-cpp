@@ -73,25 +73,6 @@ def compute_entry_spans(
     return spans
 
 
-def execution_rows(
-    ds: TraceDataset,
-    pes: Sequence[int] | None = None,
-    time_range: tuple[int, int] | None = None,
-    columns: Sequence[str] | None = None,
-) -> pl.LazyFrame:
-    """The filtered ``execution`` scan, without the name joins of entry_spans.
-
-    Aggregate these rows on integer keys and call :func:`attach_names` on the
-    result. Joined onto every execution, the name strings are carried through
-    the whole scan and are what pushes a streaming aggregation over a large
-    trace past a few GiB; joined onto the aggregate they cost nothing.
-    ``ep_id`` is the entry_method key, so leaving the join out keeps the same
-    rows.
-    """
-    lf = apply_filters(ds.execution, pes=pes, time_range=time_range)
-    return lf if columns is None else lf.select(columns)
-
-
 def execution_sql(
     ds: TraceDataset,
     pes: Sequence[int] | None = None,
@@ -99,7 +80,13 @@ def execution_sql(
     columns: str = "*",
     extra: Sequence[str] = (),
 ) -> str:
-    """:func:`execution_rows` as a SQL query, for :func:`charmvz_vis.engine.run`."""
+    """The filtered ``execution`` scan as SQL, without the name joins of entry_spans.
+
+    Aggregate these rows on integer keys and call :func:`attach_names` on the
+    result. Joined onto every execution, the name strings are carried through
+    the whole scan; joined onto the aggregate they cost nothing. ``ep_id`` is
+    the entry_method key, so leaving the join out keeps the same rows.
+    """
     clause = engine.where(pes=pes, time_range=time_range, extra=extra)
     return f"SELECT {columns} FROM {ds.sql_table('execution')} {clause}"
 
@@ -122,19 +109,6 @@ def clipped_duration_sql(time_range: tuple[int, int]) -> str:
         f"greatest(least(coalesce(end_time_us, {t_end}), {t_end})"
         f" - greatest(start_time_us, {t_start}), 0)"
     )
-
-
-def distinct_pes(*frames: pl.LazyFrame) -> list[int]:
-    """Sorted ``pe_id`` values occurring in any of ``frames``.
-
-    Loops that hold one PE's rows at a time take their PEs from the rows
-    themselves: a PE missing from ``processing_element`` still has its rows
-    counted, as it would by a single query over the whole table.
-    """
-    found: set[int] = set()
-    for frame in frames:
-        found.update(collect(frame.select("pe_id").unique())["pe_id"].to_list())
-    return sorted(found)
 
 
 FrameT = TypeVar("FrameT", pl.DataFrame, pl.LazyFrame)
@@ -504,14 +478,19 @@ def percent_imbalance_by_bin(
 
 
 def _buckets_equally_spaced(
-    spans: pl.LazyFrame, points: list[float], first: float, step: float, total_nodes: int
+    con: duckdb.DuckDBPyConnection,
+    spans_sql: str,
+    points: list[float],
+    first: float,
+    step: float,
+    total_nodes: int,
 ) -> pl.DataFrame | None:
     """Load and row count per ``(node, k)``, ``k`` = number of points <= start.
 
     ``points`` are ``first + i * step`` for ``i = 1..len(points)``, so ``k`` is
     estimated arithmetically and corrected by one step against the points
     themselves. A join against a table of ``len(points) + 1`` rows is all the
-    streaming engine has to hold.
+    engine has to hold.
 
     Returns ``None`` when some start is still outside its bucket after the
     correction. That happens when rounding makes sampled points coincide (start
@@ -524,7 +503,7 @@ def _buckets_equally_spaced(
     # one-step correction without joining again.
     inf = float("inf")
     padded = [-inf, -inf, *points, inf, inf]
-    lookup = pl.LazyFrame(
+    lookup = pl.DataFrame(
         {
             "_k": list(range(n_points + 1)),
             "_below2": padded[0 : n_points + 1],
@@ -540,25 +519,31 @@ def _buckets_equally_spaced(
             "_at2": pl.Float64,
         },
     )
-    s = pl.col("start_time_us").cast(pl.Float64)
     if step > 0:
-        estimate = ((s - first) / step).floor().cast(pl.Int64).clip(0, n_points)
+        estimate = f"greatest(least(floor((s - $first) / $step), {n_points}), 0)::BIGINT"
+        params = {"first": first, "step": step}
     else:
-        estimate = pl.lit(0, dtype=pl.Int64)
-    early, late = s < pl.col("_below"), s >= pl.col("_at")
-    outside = (early & (s < pl.col("_below2"))) | (late & (s >= pl.col("_at2")))
-    buckets = collect(
-        spans.select("pe_id", "start_time_us", "wall_duration_us", estimate.alias("_k"))
-        .join(lookup, on="_k", how="left")
-        .group_by(
-            (pl.col("pe_id") % total_nodes).alias("node"),
-            pl.col("_k") - early.cast(pl.Int64) + late.cast(pl.Int64),
-        )
-        .agg(
-            pl.col("wall_duration_us").sum().alias("load_us"),
-            pl.len().alias("rows"),
-            outside.sum().alias("_outside"),
-        )
+        estimate, params = "0::BIGINT", {}
+    buckets = engine.run(
+        con,
+        f"""
+        SELECT pe_id % {engine.literal(total_nodes)} AS node,
+               e._k - (s < _below)::BIGINT + (s >= _at)::BIGINT AS _k,
+               coalesce(sum(wall_duration_us), 0)::BIGINT AS load_us,
+               count(*)::UINTEGER AS rows,
+               count(*) FILTER ((s < _below AND s < _below2) OR (s >= _at AND s >= _at2))
+                   AS _outside
+        FROM (
+            SELECT pe_id, wall_duration_us, s, {estimate} AS _k
+            FROM (
+                SELECT pe_id, wall_duration_us, start_time_us::DOUBLE AS s FROM ({spans_sql})
+            )
+        ) e
+        JOIN _lookup l ON e._k = l._k
+        GROUP BY ALL
+        """,
+        params=params,
+        frames={"_lookup": lookup},
     )
     if buckets["_outside"].sum() > 0:
         return None
@@ -566,25 +551,40 @@ def _buckets_equally_spaced(
 
 
 def _buckets_per_pe(
-    spans: pl.LazyFrame, points: list[float], total_nodes: int
+    con: duckdb.DuckDBPyConnection, spans_sql: str, points: list[float], total_nodes: int
 ) -> pl.DataFrame:
     """:func:`_buckets_equally_spaced` for arbitrary sorted ``points``.
 
-    Bucketing by search is not streaming-safe, so the starts are searched one
-    PE at a time; the peak is the busiest PE's executions.
+    Each start is matched to the last point at or before it with an ASOF
+    join, which sorts the starts. DuckDB's memory limit does not hold for
+    that sort over a whole trace, so it runs one PE at a time; the peak is
+    the busiest PE's executions.
     """
-    sorted_points = np.asarray(points, dtype=np.float64)
-    parts = []
-    for pe in distinct_pes(spans):
-        rows = collect(spans.filter(pl.col("pe_id") == pe))
-        k = np.searchsorted(
-            sorted_points, rows["start_time_us"].to_numpy().astype(np.float64), side="right"
+    indexed = pl.DataFrame(
+        {"_k": list(range(1, len(points) + 1)), "_p": points},
+        schema={"_k": pl.Int64, "_p": pl.Float64},
+    )
+    node = f"pe_id % {engine.literal(total_nodes)}"
+    pes = engine.run(con, f"SELECT DISTINCT pe_id FROM ({spans_sql})")["pe_id"].to_list()
+    parts = [
+        engine.run(
+            con,
+            f"""
+            SELECT {node} AS node,
+                   coalesce(p._k, 0) AS _k,
+                   coalesce(sum(wall_duration_us), 0)::BIGINT AS load_us,
+                   count(*)::UINTEGER AS rows
+            FROM (
+                SELECT pe_id, wall_duration_us, start_time_us::DOUBLE AS s
+                FROM ({spans_sql}) WHERE pe_id = {engine.literal(pe)}
+            ) e
+            ASOF LEFT JOIN _points p ON e.s >= p._p
+            GROUP BY ALL
+            """,
+            frames={"_points": indexed},
         )
-        parts.append(
-            rows.with_columns(pl.Series("_k", k, dtype=pl.Int64))
-            .group_by((pl.col("pe_id") % total_nodes).alias("node"), "_k")
-            .agg(pl.col("wall_duration_us").sum().alias("load_us"), pl.len().alias("rows"))
-        )
+        for pe in sorted(pes)
+    ]
     if not parts:
         return pl.DataFrame(
             schema={"node": pl.Int32, "_k": pl.Int64, "load_us": pl.Int64, "rows": pl.UInt32}
@@ -617,7 +617,7 @@ def cumulative_percent_imbalance_by_time(
     Each execution is counted once, in the bucket between the two points that
     enclose its start, and the per-point loads are cumulative sums over the
     buckets. For the default equally spaced points the buckets are computed in
-    one streaming pass; explicit ``time_points_us`` (and default points that
+    one pass; explicit ``time_points_us`` (and default points that
     rounding made coincide) are bucketed one PE at a time, which holds the
     busiest PE's executions in memory.
     """
@@ -626,17 +626,21 @@ def cumulative_percent_imbalance_by_time(
     if total_time_points < 2 and time_points_us is None:
         raise ValueError("total_time_points must be at least 2")
 
-    spans = execution_rows(
-        ds, pes=pes, time_range=time_range,
-        columns=["pe_id", "start_time_us", "wall_duration_us"],
-    ).filter(pl.col("start_time_us").is_not_null())
+    spans = execution_sql(
+        ds,
+        pes,
+        time_range,
+        "pe_id, start_time_us, wall_duration_us",
+        ["start_time_us IS NOT NULL"],
+    )
 
     if time_points_us is None:
-        bounds = collect(
-            spans.select(
-                pl.col("start_time_us").min().alias("min_start_us"),
-                pl.col("start_time_us").max().alias("max_start_us"),
-            )
+        bounds = engine.run(
+            ds.con,
+            f"""
+            SELECT min(start_time_us) AS min_start_us, max(start_time_us) AS max_start_us
+            FROM ({spans})
+            """,
         )
         min_start = bounds.item(0, "min_start_us")
         max_start = bounds.item(0, "max_start_us")
@@ -665,10 +669,10 @@ def cumulative_percent_imbalance_by_time(
     buckets = None
     if time_points_us is None:
         buckets = _buckets_equally_spaced(
-            spans, unique_points, float(min_start), step, total_nodes
+            ds.con, spans, unique_points, float(min_start), step, total_nodes
         )
     if buckets is None:
-        buckets = _buckets_per_pe(spans, unique_points, total_nodes)
+        buckets = _buckets_per_pe(ds.con, spans, unique_points, total_nodes)
 
     # Point j (0-based) covers the starts in buckets 0..j; bucket n_points
     # holds starts at or after the last point and never counts.

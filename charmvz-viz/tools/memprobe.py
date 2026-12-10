@@ -106,6 +106,10 @@ def calls(ds: cv.TraceDataset, bins: int) -> dict:
         "timeline_overview": lambda: cv.timeline_overview(ds, bin_width_us=bin_us),
         "percent_imbalance": lambda: cv.percent_imbalance(ds, bin_us),
         "paper_percent_imbalance": lambda: cv.paper_percent_imbalance(ds),
+        # Unequally spaced, so the buckets are searched one PE at a time.
+        "paper_percent_imbalance_explicit": lambda: cv.paper_percent_imbalance(
+            ds, time_points_us=[t0 + (t1 - t0) * (i / 100) ** 2 for i in range(1, 101)]
+        ),
         "timeline_with_imbalance": lambda: cv.timeline_with_imbalance(ds, bin_width_us=bin_us),
         "timeline_with_paper_imbalance": lambda: cv.timeline_with_paper_imbalance(
             ds, bin_width_us=bin_us

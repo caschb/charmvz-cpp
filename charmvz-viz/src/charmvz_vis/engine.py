@@ -1,9 +1,9 @@
 """Execution policy for every query the package runs.
 
-Two engines run the queries. DuckDB runs the aggregations that scan the whole
-of ``execution`` or ``message`` (:func:`run`): on those it needs about a third
-of the time and half the memory of polars' streaming engine. Polars runs
-everything else, and its frames are what the package hands to callers.
+Two engines run the queries. DuckDB runs every query that scans ``execution``
+or ``message`` (:func:`run`): on those it needs a fraction of the time and
+memory of polars' streaming engine. Polars runs the small tables and the work
+on aggregated results, and its frames are what the package hands to callers.
 
 Every polars ``collect`` goes through :func:`collect`, so that side runs on
 the streaming engine regardless of ``POLARS_ENGINE_AFFINITY`` or any
@@ -118,6 +118,13 @@ def connect() -> duckdb.DuckDBPyConnection:
     return con
 
 
+# One query at a time per process. A cursor per query would let threads share
+# a connection without this, but a new cursor does not share the cached
+# Parquet footers and parses them again: 160 ms a query against 25 ms on a
+# 7 GB execution table. DuckDB runs each query on every core regardless.
+_query_lock = threading.Lock()
+
+
 def run(
     con: duckdb.DuckDBPyConnection,
     sql: str,
@@ -128,16 +135,16 @@ def run(
 
     ``params`` are bound to ``$name`` placeholders; pass floats this way, a
     decimal literal is not guaranteed to round to the same double. ``frames``
-    are visible to this query under their keys. Each call uses its own
-    cursor, so a connection can serve several threads.
+    are visible to this query under their keys.
     """
-    cursor = con.cursor()
-    try:
-        for name, frame in (frames or {}).items():
-            cursor.register(name, frame.to_arrow())
-        return pl.from_arrow(cursor.sql(sql, params=dict(params or {})).to_arrow_table())
-    finally:
-        cursor.close()
+    with _query_lock:
+        try:
+            for name, frame in (frames or {}).items():
+                con.register(name, frame.to_arrow())
+            return pl.from_arrow(con.sql(sql, params=dict(params or {})).to_arrow_table())
+        finally:
+            for name in frames or {}:
+                con.unregister(name)
 
 
 def quote(text: str | Path) -> str:

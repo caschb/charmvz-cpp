@@ -20,10 +20,8 @@ from charmvz_vis.derived import (
 
 
 def _connection_with(name: str, frame: pl.DataFrame):
-    """A connection holding ``frame`` as a table every cursor can see."""
     con = engine.connect()
-    con.register("_frame", frame.to_arrow())
-    con.execute(f"CREATE TABLE {name} AS SELECT * FROM _frame")
+    con.register(name, frame.to_arrow())
     return con
 
 

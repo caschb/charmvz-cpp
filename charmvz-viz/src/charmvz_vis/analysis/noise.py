@@ -30,8 +30,8 @@ from typing import TYPE_CHECKING, Sequence
 
 import polars as pl
 
-from ..derived import compute_idle_spans, distinct_pes, execution_rows, execution_sql
-from ..engine import collect, literal, run
+from ..derived import execution_sql, idle_sql
+from ..engine import literal, run
 
 if TYPE_CHECKING:
     from ..dataset import TraceDataset
@@ -129,44 +129,45 @@ def _idle_gap_candidates(
 
     The sort and running maximum need every span of a PE in memory, so the PEs
     are processed one at a time: the peak is the busiest PE's spans rather
-    than the whole trace's. Of two spans starting together, whichever sorts
+    than the whole trace's. As one window over the whole trace the query
+    needed 4.3 GiB on 88.5M executions, and DuckDB's memory limit did not
+    stop it being OOM-killed under 2 GiB. Of two spans starting together, whichever sorts
     second has a running maximum past its start, so the order of ties cannot
     change the gaps.
     """
-    all_execs = execution_rows(
-        ds, pes=pes, time_range=time_range, columns=["pe_id", "start_time_us", "end_time_us"]
-    )
-    all_idles = compute_idle_spans(ds, pes=pes, time_range=time_range).select(
-        "pe_id", "start_time_us", "end_time_us"
-    )
+    columns = "pe_id, start_time_us, end_time_us"
+    # An unterminated span covers only its own start, which keeps a null end
+    # from swallowing the running maximum.
+    occupied = f"""
+        SELECT pe_id, start_time_us, coalesce(end_time_us, start_time_us) AS end_us
+        FROM ({execution_sql(ds, pes, time_range, columns)})
+        UNION ALL
+        SELECT pe_id, start_time_us, coalesce(end_time_us, start_time_us)
+        FROM ({idle_sql(ds, pes, time_range, columns)})
+    """
+    found = run(ds.con, f"SELECT DISTINCT pe_id FROM ({occupied})")["pe_id"].to_list()
 
-    gaps = []
-    for pe in distinct_pes(all_execs, all_idles):
-        execs = all_execs.filter(pl.col("pe_id") == pe).drop("pe_id")
-        idles = all_idles.filter(pl.col("pe_id") == pe).drop("pe_id")
-        occupied = collect(
-            pl.concat([execs, idles], how="vertical").with_columns(
-                # An unterminated span covers only its own start, which keeps a
-                # null end from swallowing the running maximum.
-                pl.col("end_time_us").fill_null(pl.col("start_time_us")),
+    gaps = [
+        run(
+            ds.con,
+            f"""
+            SELECT 'idle_gap' AS kind,
+                   {literal(pe)}::INTEGER AS pe_id,
+                   _prev_end_us AS time_us,
+                   (start_time_us - _prev_end_us)::BIGINT AS noise_us
+            FROM (
+                SELECT start_time_us,
+                       max(end_us) OVER (
+                           ORDER BY start_time_us
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                       ) AS _prev_end_us
+                FROM ({occupied}) WHERE pe_id = {literal(pe)}
             )
+            WHERE start_time_us - _prev_end_us >= {literal(bin_width_us)}
+            """,
         )
-        gaps.append(
-            occupied.sort("start_time_us")
-            .with_columns(
-                pl.col("end_time_us").cum_max().shift(1).alias("_prev_end_us"),
-            )
-            .with_columns(
-                (pl.col("start_time_us") - pl.col("_prev_end_us")).alias("_noise_us"),
-            )
-            .filter(pl.col("_noise_us") >= bin_width_us)
-            .select(
-                pl.lit("idle_gap", dtype=pl.String).alias("kind"),
-                pl.lit(pe, dtype=pl.Int32).alias("pe_id"),
-                pl.col("_prev_end_us").alias("time_us"),
-                pl.col("_noise_us").cast(pl.Int64).alias("noise_us"),
-            )
-        )
+        for pe in sorted(found)
+    ]
     return pl.concat(gaps, how="vertical") if gaps else pl.DataFrame(
         schema={k: _OCCURRENCE_SCHEMA[k] for k in ("kind", "pe_id", "time_us", "noise_us")}
     )
