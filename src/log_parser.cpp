@@ -1,5 +1,6 @@
 #include "log_parser.h"
 #include "builders.h"
+#include "field_reader.h"
 #include "line_reader.h"
 #include "memory_budget.h"
 #include "parquet_writer.h"
@@ -14,7 +15,6 @@
 #include <optional>
 #include <regex>
 #include <spdlog/spdlog.h>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -60,24 +60,6 @@ auto resolve_entry(const StsData &sts_data, uint16_t ep_id, int32_t pe_id)
 auto is_chare_array(const StsData &sts_data, int32_t collection_id) -> bool {
   auto chare_it = sts_data.chare_map.find(collection_id);
   return chare_it != sts_data.chare_map.end() && chare_it->second.ndims >= 1;
-}
-
-// Reads a std::string as the Projections text pup-er writes it: a decimal
-// length, then exactly that many characters with no separator between them.
-// `toProjectionsFile::bytes` emits Tchar as "%c"
-// (charm/src/ck-perf/trace-projections.C:1527), so the characters begin
-// immediately after the length's digits and must be read *without* skipping
-// whitespace -- a note may legitimately start with a space.
-auto read_pup_string(std::istringstream &iss) -> std::string {
-  size_t length = 0;
-  iss >> length;
-  if (!iss) {
-    return {};
-  }
-  std::string value(length, '\0');
-  iss.read(value.data(), static_cast<std::streamsize>(length));
-  value.resize(static_cast<size_t>(iss.gcount()));
-  return value;
 }
 
 // Fills in the registered name of a user event, when the STS EVENT table
@@ -428,7 +410,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
     // A record whose required fields could not all be read is a truncated
     // line, typically the last one of a log cut off mid-write. Its defaulted
     // zeros must not reach any table or pairing state.
-    auto malformed = [&](std::istringstream &iss, LogType type) {
+    auto malformed = [&](const FieldReader &iss, LogType type) {
       if (iss)
         return false;
       spdlog::warn("Malformed {} record on PE {} ({}); skipped",
@@ -440,7 +422,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
     while (log_stream.getline(line)) {
       if (line.empty())
         continue;
-      std::istringstream iss(line);
+      FieldReader iss(line);
       int token = 0;
       iss >> token;
       if (!iss) {
@@ -697,7 +679,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
         iss >> e.itime;
         if (malformed(iss, type))
           break;
-        e.userSuppliedNote = read_pup_string(iss);
+        e.userSuppliedNote = iss.pup_string();
         UserEventOccurrence occurrence{};
         occurrence.pe_id = current_pe_id;
         occurrence.record_type = static_cast<int32_t>(type);
@@ -711,7 +693,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
         iss >> e.itime >> e.iEndTime >> e.event;
         if (malformed(iss, type))
           break;
-        e.userSuppliedNote = read_pup_string(iss);
+        e.userSuppliedNote = iss.pup_string();
         UserEventOccurrence occurrence{};
         occurrence.pe_id = current_pe_id;
         occurrence.record_type = static_cast<int32_t>(type);

@@ -1,3 +1,4 @@
+#include "field_reader.h"
 #include "line_reader.h"
 #include "log_parser.h"
 #include "rc_parser.h"
@@ -16,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -511,4 +513,61 @@ TEST_CASE("LineReader yields the lines std::getline does", "[log_parser]") {
 
   CHECK(actual.size() == expected.size());
   CHECK(actual == expected);
+}
+
+namespace {
+
+// Two fields of type T read from `text` by each reader, or nothing when the
+// reader ends in a failed state.
+template <class T, class Reader>
+auto read_pair(Reader &&reader) -> std::optional<std::pair<T, T>> {
+  T first{};
+  T second{};
+  reader >> first >> second;
+  if (!reader)
+    return std::nullopt;
+  return std::make_pair(first, second);
+}
+
+template <class T> void check_same_as_stream(const std::string &text) {
+  INFO("record text: '" << text << "'");
+  CHECK(read_pair<T>(charmvz::FieldReader(text)) ==
+        read_pair<T>(std::istringstream(text)));
+}
+
+} // namespace
+
+TEST_CASE("FieldReader accepts and rejects what stream extraction does",
+          "[log_parser]") {
+  // The spellings where std::from_chars and the stream disagree, plus the
+  // truncated and overflowing fields that decide whether a record is skipped.
+  const std::vector<std::string> integers = {
+      "12 34",    "  12\t34 ", "+12 34",   "-12 -34", "-1 7",
+      "+-1 7",    "- 1 7",     "12",       "12 ",     "",
+      "12 x",     "12abc 3",   "12.5 3",   "70000 1", "-70000 1",
+      "65535 1",  "-65535 1",  "-65536 1", "2147483648 1",
+      "-2147483648 1",         "18446744073709551615 1",
+      "18446744073709551616 1", "-18446744073709551615 1", "007 08"};
+  for (const auto &text : integers) {
+    check_same_as_stream<int32_t>(text);
+    check_same_as_stream<uint16_t>(text);
+    check_same_as_stream<uint64_t>(text);
+  }
+  for (const std::string text :
+       {"1.5 -1", "+1.5 2", "-.5 3.", "1e3 2E-2", "nan 1", "inf 1", "-inf 1",
+        "0.1 0.30000000000000004", "1 x", "1", "-1.000000 12.345678"})
+    check_same_as_stream<double>(text);
+}
+
+TEST_CASE("FieldReader reads a PUP string that is cut short", "[log_parser]") {
+  charmvz::FieldReader complete("5 a b   7");
+  CHECK(complete.pup_string() == " a b ");
+  int32_t after = 0;
+  complete >> after;
+  CHECK(after == 7);
+  CHECK(complete);
+
+  charmvz::FieldReader truncated("9abc");
+  CHECK(truncated.pup_string() == "abc");
+  CHECK_FALSE(truncated);
 }
