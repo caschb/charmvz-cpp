@@ -11,6 +11,7 @@
 #include <optional>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -538,6 +539,15 @@ void reconstruct_message_and_migration(LogParserResult &log_data,
                                        const std::string &output_dir) {
   spdlog::info("Starting Stage 3 reconstruction message and migrations");
   write_processing_elements(log_data, rc_data, output_dir);
+  {
+    // Without spilled runs the three sorters each sort one buffer in memory,
+    // about 6% of a conversion's CPU time when done one after another.
+    std::thread receivers([&] { log_data.receivers.presort(); });
+    std::thread locations([&] { log_data.instance_locations.presort(); });
+    log_data.creations.presort();
+    receivers.join();
+    locations.join();
+  }
   write_messages(log_data, rc_data, output_dir);
   write_migrations(log_data, rc_data, output_dir);
   log_data.spill->diagnostics.peak_arrow_bytes =

@@ -237,6 +237,7 @@ them during reconstruction. The budget is a target, not a hard RSS limit:
 ```
 
 - The output is identical, row for row, to an unlimited run. Only the time and the disk traffic change.
+- Without a budget, each Parquet writer encodes on its own thread and may hold two row groups beyond its builder's. With a budget, encoding stays on the parsing thread so that the memory floor is unchanged. Log decompression runs on a second thread in both cases.
 - The spill directory must be on disk. **A RAM-backed `/tmp` (tmpfs, common on desktop Linux) defeats the budget**: spilled data written there still occupies memory. Check with `df -T /tmp`; if the type is `tmpfs`, pass `--spill-dir` pointing at a real file system.
 - Spill runs are zstd-compressed; on a 544-PE ChaNGa trace they take about a tenth of the space of the records they hold. The warning logged when the spill file system looks small still assumes the decompressed log size, so it overstates the need.
 - Instance identities, open processing and user-event pairing state, step

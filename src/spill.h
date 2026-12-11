@@ -313,6 +313,7 @@ public:
   void push(T record) {
     heap_bytes_ += record_heap_bytes(record);
     buffer_.push_back(std::move(record));
+    sorted_ = false;
   }
 
   [[nodiscard]] auto size() const -> std::size_t { return buffer_.size(); }
@@ -345,11 +346,22 @@ public:
     heap_bytes_ = 0;
   }
 
+  // Does finish()'s in-memory sort ahead of it. It touches nothing but this
+  // sorter's buffer, so different sorters can be sorted on different threads.
+  // Nothing happens once a run exists: finish() then spills and merges.
+  void presort() {
+    if (!runs_.empty() || sorted_)
+      return;
+    std::sort(buffer_.begin(), buffer_.end(), Less{});
+    sorted_ = true;
+  }
+
   // Leaves the sorter empty. Once anything has been spilled the remainder is
   // spilled too, so the merge holds only its read buffers.
   auto finish() -> SortedStream<T, Less> {
     if (runs_.empty()) {
-      std::sort(buffer_.begin(), buffer_.end(), Less{});
+      presort();
+      sorted_ = false;
       heap_bytes_ = 0;
       return SortedStream<T, Less>(std::exchange(buffer_, {}));
     }
@@ -401,6 +413,7 @@ private:
 
   std::vector<T> buffer_;
   std::size_t heap_bytes_ = 0;
+  bool sorted_ = false;
   std::vector<std::filesystem::path> runs_;
   SpillContext *context_ = nullptr;
   SpillStreamStats *stats_ = nullptr;

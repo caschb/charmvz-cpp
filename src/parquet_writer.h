@@ -1,9 +1,13 @@
 #pragma once
 #include <arrow/api.h>
 #include <arrow/io/file.h>
+#include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <parquet/arrow/writer.h>
 #include <string>
+#include <thread>
 
 namespace charmvz {
 
@@ -21,14 +25,36 @@ public:
                 parquet::Compression::type compression = kDefaultCompression);
   ~ParquetWriter();
 
+  // Hands the batch to this writer's encoding thread and returns. Encoding
+  // and compressing are about a quarter of a conversion's CPU time and need
+  // nothing from the caller. At most one batch waits while another is being
+  // encoded, so a writer holds up to two row groups beyond its builder's.
+  // Batches are written in the order they were handed over.
   void WriteBatch(std::shared_ptr<arrow::RecordBatch> batch);
+  // With `enabled` false every writer encodes inside WriteBatch instead. A
+  // conversion under a memory budget does that: the budget's floor counts one
+  // row group per table, not the two more a writer's thread can hold.
+  static void EncodeInBackground(bool enabled);
+  // Waits for every batch handed over to be written, then closes the file.
   void Close();
 
 private:
+  void encode_batches();
+  void write_now(const std::shared_ptr<arrow::RecordBatch> &batch);
+
   std::shared_ptr<arrow::Schema> schema_;
   std::shared_ptr<arrow::io::FileOutputStream> out_stream_;
   std::unique_ptr<parquet::arrow::FileWriter> writer_;
   bool closed_ = false;
+
+  static inline std::atomic<bool> background_{true};
+  std::mutex mutex_;
+  std::condition_variable handed_over_;
+  std::condition_variable taken_;
+  std::shared_ptr<arrow::RecordBatch> waiting_;
+  bool stopping_ = false;
+  // Started by the first batch: most writers of a run see few or none.
+  std::thread encoder_;
 };
 
 } // namespace charmvz

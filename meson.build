@@ -31,6 +31,9 @@ arrow_dep = dependency('arrow', required: true, include_type: 'system')
 parquet_dep = dependency('parquet', required: true, include_type: 'system')
 deps += [arrow_dep, parquet_dep]
 
+# the log reader and the Parquet writers each run a helper thread
+deps += dependency('threads')
+
 # add Catch2 as a dependency
 catch2_dep = dependency(
     'Catch2',

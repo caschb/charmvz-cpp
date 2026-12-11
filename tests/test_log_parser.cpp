@@ -1,3 +1,4 @@
+#include "line_reader.h"
 #include "log_parser.h"
 #include "rc_parser.h"
 #include "reconstruction.h"
@@ -477,4 +478,37 @@ TEST_CASE("Partial step brackets keep their per-PE envelope",
     CHECK_FALSE(open_steps.ints("global_end_time_us")[0].has_value());
     CHECK(open_steps.ints("pe_count")[0] == 2);
   }
+}
+
+TEST_CASE("LineReader yields the lines std::getline does", "[log_parser]") {
+  // Longer than several of the reader's blocks, so lines straddle block
+  // boundaries, with empty lines and a last line that has no newline.
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("charmvz_line_reader_" + std::to_string(::getpid()));
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 300000; ++i) {
+      out << std::string(static_cast<size_t>(i % 37), 'x') << i << '\n';
+      if (i % 1000 == 0)
+        out << '\n';
+    }
+    out << "unterminated";
+  }
+
+  std::vector<std::string> expected;
+  {
+    std::ifstream in(path, std::ios::binary);
+    for (std::string line; std::getline(in, line);)
+      expected.push_back(line);
+  }
+  std::vector<std::string> actual;
+  {
+    charmvz::LineReader reader(path.string());
+    for (std::string line; reader.getline(line);)
+      actual.push_back(line);
+  }
+  std::filesystem::remove(path);
+
+  CHECK(actual.size() == expected.size());
+  CHECK(actual == expected);
 }

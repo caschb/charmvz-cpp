@@ -45,6 +45,38 @@ ParquetWriter::~ParquetWriter() { Close(); }
 void ParquetWriter::WriteBatch(std::shared_ptr<arrow::RecordBatch> batch) {
   if (closed_)
     return;
+  if (!background_ && !encoder_.joinable()) {
+    write_now(batch);
+    return;
+  }
+  std::unique_lock lock(mutex_);
+  taken_.wait(lock, [this] { return waiting_ == nullptr; });
+  waiting_ = std::move(batch);
+  if (!encoder_.joinable())
+    encoder_ = std::thread([this] { encode_batches(); });
+  lock.unlock();
+  handed_over_.notify_one();
+}
+
+void ParquetWriter::EncodeInBackground(bool enabled) { background_ = enabled; }
+
+void ParquetWriter::encode_batches() {
+  while (true) {
+    std::unique_lock lock(mutex_);
+    handed_over_.wait(lock,
+                      [this] { return stopping_ || waiting_ != nullptr; });
+    if (waiting_ == nullptr)
+      return;
+    auto batch = std::move(waiting_);
+    waiting_ = nullptr;
+    lock.unlock();
+    taken_.notify_one();
+    write_now(batch);
+  }
+}
+
+void ParquetWriter::write_now(
+    const std::shared_ptr<arrow::RecordBatch> &batch) {
   auto table_result = arrow::Table::FromRecordBatches({batch});
   if (!table_result.ok()) {
     spdlog::error("Failed to create table from batch: {}",
@@ -60,6 +92,14 @@ void ParquetWriter::WriteBatch(std::shared_ptr<arrow::RecordBatch> batch) {
 void ParquetWriter::Close() {
   if (closed_)
     return;
+  if (encoder_.joinable()) {
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+    }
+    handed_over_.notify_one();
+    encoder_.join();
+  }
   if (writer_) {
     auto status = writer_->Close();
     if (!status.ok()) {

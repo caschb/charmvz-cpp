@@ -1,10 +1,10 @@
 #include "log_parser.h"
 #include "builders.h"
+#include "line_reader.h"
 #include "memory_budget.h"
 #include "parquet_writer.h"
 #include "schema.h"
 #include "utils/log_entry.h"
-#include "zstr.hpp"
 #include <algorithm>
 #include <arrow/builder.h>
 #include <arrow/memory_pool.h>
@@ -250,6 +250,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
                   const std::string &output_dir, int32_t step_event_id,
                   const PipelineOptions &options) -> LogParserResult {
   LogParserResult result;
+  ParquetWriter::EncodeInBackground(options.memory_budget == 0);
   const uint64_t floor_bytes = builder_floor_bytes(sts_data.papi_event_names);
   result.spill = make_spill_context(options, floor_bytes, log_file_paths);
   result.creations.attach(result.spill.get(),
@@ -324,9 +325,9 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
     const std::string &log_path = ordered_log.second;
     spdlog::info("Processing log: {}", log_path);
 
-    zstr::ifstream log_stream(log_path);
+    LineReader log_stream(log_path);
     std::string line;
-    std::getline(log_stream, line);
+    log_stream.getline(line);
 
     // One ProcessingElement row per valid log, whether or not the markers
     // that bound its computation were written.
@@ -436,7 +437,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
       return true;
     };
 
-    while (std::getline(log_stream, line)) {
+    while (log_stream.getline(line)) {
       if (line.empty())
         continue;
       std::istringstream iss(line);
