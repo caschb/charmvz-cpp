@@ -54,6 +54,8 @@ enum class LogType {
   USER_EVENT_PAIR = 100,
 };
 
+// Kept free of owning members: one is filled for every log line and open
+// executions are stored as copies, so a destructor here runs per record.
 struct LogEntry {
   LogType type;
   uint16_t mIdx;
@@ -67,7 +69,6 @@ struct LogEntry {
   int32_t id[CHARE_INDEX_SLOTS];
   uint64_t papiValues[NUMPAPIEVENTS];
   int32_t numpes;
-  std::vector<int32_t> pes;
   // End timestamp of a self-contained bracketed record
   // (USER_SUPPLIED_BRACKETED_NOTE).
   uint64_t iEndTime;
@@ -77,8 +78,6 @@ struct LogEntry {
   int32_t nestedID;
   // The integer datum of a USER_SUPPLIED record.
   int32_t userSuppliedData;
-  // The text of a USER_SUPPLIED_NOTE / USER_SUPPLIED_BRACKETED_NOTE record.
-  std::string userSuppliedNote;
   // The statistic value of a USER_STAT record.
   double stat;
   // The application-supplied time of a USER_STAT record, written raw rather

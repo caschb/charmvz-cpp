@@ -39,6 +39,18 @@ struct ResolvedEntry {
   int32_t index_arity;
 };
 
+// resolve_entry() and is_chare_array() for every entry method of the STS,
+// indexed by entry id. Both are asked once per BEGIN_PROCESSING record, where
+// two hash lookups each were a measurable share of the parser's time.
+struct EntryTable {
+  struct Slot {
+    ResolvedEntry entry{};
+    bool is_array = false;
+    bool known = false;
+  };
+  std::vector<Slot> slots;
+};
+
 auto resolve_entry(const StsData &sts_data, uint16_t ep_id, int32_t pe_id)
     -> ResolvedEntry {
   auto ep_it = sts_data.ep_map.find(ep_id);
@@ -52,6 +64,33 @@ auto resolve_entry(const StsData &sts_data, uint16_t ep_id, int32_t pe_id)
       sts_data.chare_map.at(ep_it->second.collection_id).ndims;
   return {ep_it->second.collection_id,
           ndims >= 1 ? ndims : NON_ARRAY_INDEX_COUNT};
+}
+
+// A BEGIN_PROCESSING record waiting for its END, with what was resolved when
+// it was read so that closing it needs no further lookup.
+struct OpenExecution {
+  LogEntry begin;
+  int64_t instance_id;
+  int32_t collection_id;
+  bool is_array;
+};
+
+auto make_entry_table(const StsData &sts_data) -> EntryTable {
+  EntryTable table;
+  for (const auto &[ep_id, ep] : sts_data.ep_map) {
+    const auto chare_it = sts_data.chare_map.find(ep.collection_id);
+    // Left unknown so that a use of it reports through resolve_entry().
+    if (ep_id < 0 || chare_it == sts_data.chare_map.end())
+      continue;
+    if (static_cast<size_t>(ep_id) >= table.slots.size())
+      table.slots.resize(static_cast<size_t>(ep_id) + 1);
+    const int32_t ndims = chare_it->second.ndims;
+    table.slots[static_cast<size_t>(ep_id)] = {
+        {ep.collection_id, ndims >= 1 ? ndims : NON_ARRAY_INDEX_COUNT},
+        ndims >= 1,
+        true};
+  }
+  return table;
 }
 
 // Only chare arrays (STS ndims >= 1) can migrate between PEs. Groups and
@@ -301,6 +340,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
       ordered_logs.begin(), ordered_logs.end(),
       [](const auto &a, const auto &b) { return a.first < b.first; });
 
+  const EntryTable entry_table = make_entry_table(sts_data);
   int64_t creation_seq = 0;
   for (const auto &ordered_log : ordered_logs) {
     const int32_t current_pe_id = ordered_log.first;
@@ -326,27 +366,20 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
     // two sources whose serials coincide never close each other's execution.
     // Ordered so that whatever is still open at end of file is emitted
     // deterministically.
-    std::map<std::pair<int32_t, int32_t>, LogEntry> open_processing_entries;
+    std::map<std::pair<int32_t, int32_t>, OpenExecution>
+        open_processing_entries;
 
     // Closes one execution. `end` is null when no END_PROCESSING was seen.
-    auto emit_execution = [&](const LogEntry &begin, const LogEntry *end) {
-      const auto entry = resolve_entry(sts_data, begin.eIdx, current_pe_id);
-      auto chare_tup =
-          std::make_tuple(entry.collection_id, begin.id[0], begin.id[1],
-                          begin.id[2], begin.id[3], begin.id[4], begin.id[5]);
-      int64_t inst_id = -1;
-      auto inst_it = result.chare_instances.find(chare_tup);
-      if (inst_it != result.chare_instances.end())
-        inst_id = inst_it->second.instance_id;
-
-      exec_builder.Append(begin, end, current_pe_id, inst_id);
+    auto emit_execution = [&](const OpenExecution &open, const LogEntry *end) {
+      const LogEntry &begin = open.begin;
+      exec_builder.Append(begin, end, current_pe_id, open.instance_id);
 
       // Retain this execution's location so Stage 3 can detect migrations as
       // changes of PE. Only chare arrays migrate, so skip everything else.
-      if (inst_id >= 0 && is_chare_array(sts_data, entry.collection_id)) {
+      if (open.is_array) {
         InstanceLocationRecord loc;
-        loc.instance_id = inst_id;
-        loc.collection_id = entry.collection_id;
+        loc.instance_id = open.instance_id;
+        loc.collection_id = open.collection_id;
         loc.pe_id = current_pe_id;
         loc.start_time_us = static_cast<int64_t>(begin.itime);
         loc.has_end_time = end != nullptr;
@@ -440,13 +473,14 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
       case LogType::CREATION:
       case LogType::CREATION_BCAST:
       case LogType::CREATION_MULTICAST: {
+        std::vector<int32_t> multicast_pes;
         iss >> e.mIdx >> e.eIdx >> e.itime >> e.event >> e.pe >> e.msglen >>
             e.irecvtime;
         if (type == LogType::CREATION_MULTICAST) {
           iss >> e.numpes;
-          e.pes.resize(e.numpes);
+          multicast_pes.resize(e.numpes);
           for (int i = 0; i < e.numpes; i++)
-            iss >> e.pes[i];
+            iss >> multicast_pes[i];
         } else if (type == LogType::CREATION_BCAST) {
           iss >> e.numpes;
         }
@@ -464,7 +498,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
         cr.broadcast_fanout = (type == LogType::CREATION_BCAST) ? e.numpes : 0;
         cr.seq = creation_seq++;
         if (type == LogType::CREATION_MULTICAST)
-          cr.dst_pes = std::move(e.pes);
+          cr.dst_pes = std::move(multicast_pes);
         pressure.before_push(result.creations, open_processing_entries.size());
         result.creations.push(std::move(cr));
         break;
@@ -474,7 +508,11 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
             e.irecvtime;
         if (malformed(iss, type))
           break;
-        const auto entry = resolve_entry(sts_data, e.eIdx, current_pe_id);
+        const bool known_entry = e.eIdx < entry_table.slots.size() &&
+                                 entry_table.slots[e.eIdx].known;
+        const auto entry =
+            known_entry ? entry_table.slots[e.eIdx].entry
+                        : resolve_entry(sts_data, e.eIdx, current_pe_id);
         for (int32_t i = 0; i < entry.index_arity; ++i) {
           int32_t index_value = 0;
           iss >> index_value;
@@ -495,11 +533,13 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
 
         auto chare_tup = std::make_tuple(entry.collection_id, e.id[0], e.id[1],
                                          e.id[2], e.id[3], e.id[4], e.id[5]);
-        if (result.chare_instances.find(chare_tup) ==
-            result.chare_instances.end()) {
+        auto [inst_it, new_instance] =
+            result.chare_instances.try_emplace(chare_tup);
+        if (new_instance) {
           ChareInstanceRecord inst;
+          // Counted after the insertion, so identifiers start at 1.
           inst.instance_id =
-              static_cast<int64_t>(result.chare_instances.size()) + 1;
+              static_cast<int64_t>(result.chare_instances.size());
           inst.collection_id = entry.collection_id;
           inst.index_0 = e.id[0];
           inst.index_1 = e.id[1];
@@ -507,7 +547,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
           inst.index_3 = e.id[3];
           inst.index_4 = e.id[4];
           inst.index_5 = e.id[5];
-          result.chare_instances[chare_tup] = inst;
+          inst_it->second = inst;
           chare_builder.Append(inst);
         }
 
@@ -516,7 +556,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
         bp.event = e.event;
         bp.dst_pe = current_pe_id;
         bp.ep_id = e.eIdx;
-        bp.instance_id = result.chare_instances.at(chare_tup).instance_id;
+        bp.instance_id = inst_it->second.instance_id;
         bp.msg_len = e.msglen;
         bp.has_recv_time = e.irecvtime != std::numeric_limits<uint64_t>::max();
         bp.recv_time_us =
@@ -525,8 +565,12 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
         pressure.before_push(result.receivers, open_processing_entries.size());
         result.receivers.push(bp);
 
+        const OpenExecution open{
+            e, bp.instance_id, entry.collection_id,
+            known_entry ? entry_table.slots[e.eIdx].is_array
+                        : is_chare_array(sts_data, entry.collection_id)};
         auto [open_it, inserted] = open_processing_entries.try_emplace(
-            std::make_pair(e.pe, e.event), e);
+            std::make_pair(e.pe, e.event), open);
         if (!inserted) {
           // Two BEGIN_PROCESSING records share a serial with no END between
           // them. (pe_id, event) is the table's key, so the pair cannot be
@@ -539,7 +583,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
                        e.pe, e.event, current_pe_id);
           ++result.diagnostics.duplicate_open_executions;
           emit_execution(open_it->second, nullptr);
-          open_it->second = e;
+          open_it->second = open;
         }
         break;
       }
@@ -569,7 +613,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
           ++result.diagnostics.orphan_end_processing;
           break;
         }
-        if (begin_it->second.eIdx != e.eIdx) {
+        if (begin_it->second.begin.eIdx != e.eIdx) {
           // The runtime repeats the entry method on the END record
           // (endExecuteLocal writes execEp), so a different one means this
           // END does not belong to that BEGIN. The BEGIN stays open.
@@ -577,7 +621,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
                        "names entry method {} but the open BEGIN_PROCESSING "
                        "names {}; dropped",
                        e.pe, e.event, current_pe_id, e.eIdx,
-                       begin_it->second.eIdx);
+                       begin_it->second.begin.eIdx);
           ++result.diagnostics.mismatched_end_processing;
           break;
         }
@@ -679,12 +723,12 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
         iss >> e.itime;
         if (malformed(iss, type))
           break;
-        e.userSuppliedNote = iss.pup_string();
+        const std::string note = iss.pup_string();
         UserEventOccurrence occurrence{};
         occurrence.pe_id = current_pe_id;
         occurrence.record_type = static_cast<int32_t>(type);
         occurrence.start_time_us = static_cast<int64_t>(e.itime);
-        occurrence.note = e.userSuppliedNote;
+        occurrence.note = note;
         occurrence.has_note = true;
         user_event_builder.Append(occurrence);
         break;
@@ -693,7 +737,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
         iss >> e.itime >> e.iEndTime >> e.event;
         if (malformed(iss, type))
           break;
-        e.userSuppliedNote = iss.pup_string();
+        const std::string note = iss.pup_string();
         UserEventOccurrence occurrence{};
         occurrence.pe_id = current_pe_id;
         occurrence.record_type = static_cast<int32_t>(type);
@@ -702,7 +746,7 @@ auto process_logs(const std::vector<std::string> &log_file_paths,
         occurrence.start_time_us = static_cast<int64_t>(e.itime);
         occurrence.end_time_us = static_cast<int64_t>(e.iEndTime);
         occurrence.has_end_time = true;
-        occurrence.note = e.userSuppliedNote;
+        occurrence.note = note;
         occurrence.has_note = true;
         user_event_builder.Append(occurrence);
         break;
