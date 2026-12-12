@@ -48,6 +48,9 @@ private:
   bool closed_ = false;
 
   static inline std::atomic<bool> background_{true};
+  // A buffered row group keeps its encoded columns in memory until it is
+  // complete, so a conversion under a memory budget keeps the serial path.
+  const bool parallel_columns_ = background_;
   std::mutex mutex_;
   std::condition_variable handed_over_;
   std::condition_variable taken_;

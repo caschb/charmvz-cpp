@@ -1,7 +1,24 @@
 #include "parquet_writer.h"
+#include <arrow/util/thread_pool.h>
 #include <spdlog/spdlog.h>
 
 namespace charmvz {
+
+namespace {
+
+// Shared by every writer. Arrow's own CPU pool has one thread per hardware
+// thread, and on the 20-process ChaNGa trace that cost 30% more CPU time and
+// a slower conversion than four threads (48.4 s against 46.4 s; two threads
+// 49.1 s, eight 45.4 s).
+constexpr int kColumnThreads = 4;
+
+auto column_pool() -> arrow::internal::Executor * {
+  static const std::shared_ptr<arrow::internal::ThreadPool> pool =
+      arrow::internal::ThreadPool::Make(kColumnThreads).ValueOrDie();
+  return pool.get();
+}
+
+} // namespace
 
 ParquetWriter::ParquetWriter(std::shared_ptr<arrow::Schema> schema,
                              const std::string &file_path,
@@ -19,8 +36,11 @@ ParquetWriter::ParquetWriter(std::shared_ptr<arrow::Schema> schema,
   // way schema-level key-value metadata survives the write. Arrow defaults it
   // off, and without it `schema::execution()`'s papi_event_N -> counter-name
   // mapping is silently dropped, leaving papi_delta_0..5 unidentifiable.
-  auto arrow_props =
-      parquet::ArrowWriterProperties::Builder().store_schema()->build();
+  parquet::ArrowWriterProperties::Builder arrow_builder;
+  arrow_builder.store_schema();
+  if (parallel_columns_)
+    arrow_builder.set_use_threads(true)->set_executor(column_pool());
+  auto arrow_props = arrow_builder.build();
 
   // Parquet's own default is Compression::UNCOMPRESSED; see
   // kDefaultCompression. The codec's default level is deliberate: on this data
@@ -77,13 +97,22 @@ void ParquetWriter::encode_batches() {
 
 void ParquetWriter::write_now(
     const std::shared_ptr<arrow::RecordBatch> &batch) {
-  auto table_result = arrow::Table::FromRecordBatches({batch});
-  if (!table_result.ok()) {
-    spdlog::error("Failed to create table from batch: {}",
-                  table_result.status().ToString());
-    return;
+  arrow::Status status;
+  if (parallel_columns_) {
+    // Arrow encodes columns on its CPU thread pool only for a buffered row
+    // group. One is opened per batch so row groups stay what WriteTable makes.
+    status = writer_->NewBufferedRowGroup();
+    if (status.ok())
+      status = writer_->WriteRecordBatch(*batch);
+  } else {
+    auto table_result = arrow::Table::FromRecordBatches({batch});
+    if (!table_result.ok()) {
+      spdlog::error("Failed to create table from batch: {}",
+                    table_result.status().ToString());
+      return;
+    }
+    status = writer_->WriteTable(**table_result, batch->num_rows());
   }
-  auto status = writer_->WriteTable(**table_result, batch->num_rows());
   if (!status.ok()) {
     spdlog::error("Failed to write batch to parquet: {}", status.ToString());
   }
