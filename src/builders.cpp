@@ -11,87 +11,77 @@ ExecutionBuilder::ExecutionBuilder(ParquetWriter &writer,
                                    int32_t total_papi_events)
     : writer_(writer), schema_(std::move(schema)),
       total_papi_events_(std::clamp(total_papi_events, 0,
-                                    static_cast<int32_t>(NUMPAPIEVENTS))) {}
+                                    static_cast<int32_t>(NUMPAPIEVENTS))) {
+  ReserveBatch();
+}
+
+void ExecutionBuilder::ReserveBatch() {
+  for (arrow::ArrayBuilder *builder : std::initializer_list<arrow::ArrayBuilder *>{
+           &pe_id, &event, &instance_id, &ep_id, &src_pe, &msg_idx, &msg_len,
+           &start_time_us, &recv_time_us, &start_cpu_us, &end_time_us,
+           &end_cpu_us, &wall_duration_us, &cpu_duration_us, &queue_wait_us}) {
+    PARQUET_THROW_NOT_OK(builder->Reserve(ROW_GROUP_SIZE));
+  }
+  for (int32_t i = 0; i < total_papi_events_; ++i) {
+    PARQUET_THROW_NOT_OK(papi_begin_[i].Reserve(ROW_GROUP_SIZE));
+    PARQUET_THROW_NOT_OK(papi_end_[i].Reserve(ROW_GROUP_SIZE));
+    PARQUET_THROW_NOT_OK(papi_delta_[i].Reserve(ROW_GROUP_SIZE));
+  }
+}
 
 void ExecutionBuilder::Append(const LogEntry &begin, const LogEntry *end,
                               int32_t execution_pe_id, int64_t inst_id) {
-  PARQUET_THROW_NOT_OK(pe_id.Append(execution_pe_id));
-  PARQUET_THROW_NOT_OK(event.Append(begin.event));
+  pe_id.UnsafeAppend(execution_pe_id);
+  event.UnsafeAppend(begin.event);
   if (inst_id >= 0) {
-    PARQUET_THROW_NOT_OK(instance_id.Append(inst_id));
+    instance_id.UnsafeAppend(inst_id);
   } else {
-    PARQUET_THROW_NOT_OK(instance_id.AppendNull());
+    instance_id.UnsafeAppendNull();
   }
-  PARQUET_THROW_NOT_OK(ep_id.Append(begin.eIdx));
-  PARQUET_THROW_NOT_OK(src_pe.Append(begin.pe));
-  PARQUET_THROW_NOT_OK(msg_idx.Append(begin.mIdx));
-  PARQUET_THROW_NOT_OK(msg_len.Append(begin.msglen));
+  ep_id.UnsafeAppend(begin.eIdx);
+  src_pe.UnsafeAppend(begin.pe);
+  msg_idx.UnsafeAppend(begin.mIdx);
+  msg_len.UnsafeAppend(begin.msglen);
 
-  PARQUET_THROW_NOT_OK(start_time_us.Append(static_cast<int64_t>(begin.itime)));
+  start_time_us.UnsafeAppend(static_cast<int64_t>(begin.itime));
   // The runtime writes -1 (as the unsigned maximum) when it has no receive
   // time. Any other value, including 0, is stored as written.
   const bool has_recv = begin.irecvtime != std::numeric_limits<uint64_t>::max();
   if (has_recv) {
-    PARQUET_THROW_NOT_OK(
-        recv_time_us.Append(static_cast<int64_t>(begin.irecvtime)));
+    recv_time_us.UnsafeAppend(static_cast<int64_t>(begin.irecvtime));
+    queue_wait_us.UnsafeAppend(static_cast<int64_t>(begin.itime) -
+                               static_cast<int64_t>(begin.irecvtime));
   } else {
-    PARQUET_THROW_NOT_OK(recv_time_us.AppendNull());
+    recv_time_us.UnsafeAppendNull();
+    queue_wait_us.UnsafeAppendNull();
   }
-  PARQUET_THROW_NOT_OK(start_cpu_us.Append(begin.icputime));
+  start_cpu_us.UnsafeAppend(begin.icputime);
 
   if (end != nullptr) {
-    PARQUET_THROW_NOT_OK(end_time_us.Append(static_cast<int64_t>(end->itime)));
-    PARQUET_THROW_NOT_OK(end_cpu_us.Append(end->icputime));
+    end_time_us.UnsafeAppend(static_cast<int64_t>(end->itime));
+    end_cpu_us.UnsafeAppend(end->icputime);
+    wall_duration_us.UnsafeAppend(static_cast<int64_t>(end->itime) -
+                                  static_cast<int64_t>(begin.itime));
+    cpu_duration_us.UnsafeAppend(static_cast<int64_t>(end->icputime) -
+                                 static_cast<int64_t>(begin.icputime));
   } else {
-    PARQUET_THROW_NOT_OK(end_time_us.AppendNull());
-    PARQUET_THROW_NOT_OK(end_cpu_us.AppendNull());
+    end_time_us.UnsafeAppendNull();
+    end_cpu_us.UnsafeAppendNull();
+    wall_duration_us.UnsafeAppendNull();
+    cpu_duration_us.UnsafeAppendNull();
   }
 
-  auto append_papi_triplet = [&](arrow::Int64Builder &begin_builder,
-                                 arrow::Int64Builder &end_builder,
-                                 arrow::Int64Builder &delta_builder,
-                                 size_t index) {
-    if (static_cast<int32_t>(index) >= total_papi_events_) {
-      PARQUET_THROW_NOT_OK(begin_builder.AppendNull());
-      PARQUET_THROW_NOT_OK(end_builder.AppendNull());
-      PARQUET_THROW_NOT_OK(delta_builder.AppendNull());
-      return;
+  for (int32_t i = 0; i < total_papi_events_; ++i) {
+    const int64_t begin_value = static_cast<int64_t>(begin.papiValues[i]);
+    papi_begin_[i].UnsafeAppend(begin_value);
+    if (end != nullptr) {
+      const int64_t end_value = static_cast<int64_t>(end->papiValues[i]);
+      papi_end_[i].UnsafeAppend(end_value);
+      papi_delta_[i].UnsafeAppend(end_value - begin_value);
+    } else {
+      papi_end_[i].UnsafeAppendNull();
+      papi_delta_[i].UnsafeAppendNull();
     }
-    const int64_t begin_value = static_cast<int64_t>(begin.papiValues[index]);
-    PARQUET_THROW_NOT_OK(begin_builder.Append(begin_value));
-    if (end == nullptr) {
-      PARQUET_THROW_NOT_OK(end_builder.AppendNull());
-      PARQUET_THROW_NOT_OK(delta_builder.AppendNull());
-      return;
-    }
-    const int64_t end_value = static_cast<int64_t>(end->papiValues[index]);
-    PARQUET_THROW_NOT_OK(end_builder.Append(end_value));
-    PARQUET_THROW_NOT_OK(delta_builder.Append(end_value - begin_value));
-  };
-
-  append_papi_triplet(papi_begin_0, papi_end_0, papi_delta_0, 0);
-  append_papi_triplet(papi_begin_1, papi_end_1, papi_delta_1, 1);
-  append_papi_triplet(papi_begin_2, papi_end_2, papi_delta_2, 2);
-  append_papi_triplet(papi_begin_3, papi_end_3, papi_delta_3, 3);
-  append_papi_triplet(papi_begin_4, papi_end_4, papi_delta_4, 4);
-  append_papi_triplet(papi_begin_5, papi_end_5, papi_delta_5, 5);
-
-  if (end != nullptr) {
-    PARQUET_THROW_NOT_OK(wall_duration_us.Append(
-        static_cast<int64_t>(end->itime) - static_cast<int64_t>(begin.itime)));
-    PARQUET_THROW_NOT_OK(
-        cpu_duration_us.Append(static_cast<int64_t>(end->icputime) -
-                               static_cast<int64_t>(begin.icputime)));
-  } else {
-    PARQUET_THROW_NOT_OK(wall_duration_us.AppendNull());
-    PARQUET_THROW_NOT_OK(cpu_duration_us.AppendNull());
-  }
-  if (has_recv) {
-    PARQUET_THROW_NOT_OK(
-        queue_wait_us.Append(static_cast<int64_t>(begin.itime) -
-                             static_cast<int64_t>(begin.irecvtime)));
-  } else {
-    PARQUET_THROW_NOT_OK(queue_wait_us.AppendNull());
   }
 
   TryFlush();
@@ -100,68 +90,45 @@ void ExecutionBuilder::Append(const LogEntry &begin, const LogEntry *end,
 void ExecutionBuilder::Flush() {
   if (pe_id.length() == 0)
     return;
-  std::shared_ptr<arrow::Array> arr_pe_id, arr_event, arr_instance_id,
-      arr_ep_id, arr_src_pe, arr_msg_idx, arr_msg_len;
-  std::shared_ptr<arrow::Array> arr_start_time_us, arr_recv_time_us,
-      arr_start_cpu_us, arr_end_time_us, arr_end_cpu_us;
-  std::shared_ptr<arrow::Array> arr_pb0, arr_pb1, arr_pb2, arr_pb3, arr_pb4,
-      arr_pb5;
-  std::shared_ptr<arrow::Array> arr_pe0, arr_pe1, arr_pe2, arr_pe3, arr_pe4,
-      arr_pe5;
-  std::shared_ptr<arrow::Array> arr_wall, arr_cpu, arr_queue, arr_pd0, arr_pd1,
-      arr_pd2, arr_pd3, arr_pd4, arr_pd5;
+  const int64_t rows = pe_id.length();
+  std::vector<std::shared_ptr<arrow::Array>> arrays;
+  arrays.reserve(schema_->num_fields());
+  auto finish = [&](arrow::ArrayBuilder &builder) {
+    std::shared_ptr<arrow::Array> array;
+    PARQUET_THROW_NOT_OK(builder.Finish(&array));
+    arrays.push_back(std::move(array));
+  };
+  std::shared_ptr<arrow::Array> absent;
+  auto finish_papi = [&](std::array<arrow::Int64Builder, NUMPAPIEVENTS> &set) {
+    for (int32_t i = 0; i < static_cast<int32_t>(NUMPAPIEVENTS); ++i) {
+      if (i < total_papi_events_) {
+        finish(set[i]);
+        continue;
+      }
+      if (!absent) {
+        absent = arrow::MakeArrayOfNull(arrow::int64(), rows).ValueOrDie();
+      }
+      arrays.push_back(absent);
+    }
+  };
 
-  PARQUET_THROW_NOT_OK(pe_id.Finish(&arr_pe_id));
-  PARQUET_THROW_NOT_OK(event.Finish(&arr_event));
-  PARQUET_THROW_NOT_OK(instance_id.Finish(&arr_instance_id));
-  PARQUET_THROW_NOT_OK(ep_id.Finish(&arr_ep_id));
-  PARQUET_THROW_NOT_OK(src_pe.Finish(&arr_src_pe));
-  PARQUET_THROW_NOT_OK(msg_idx.Finish(&arr_msg_idx));
-  PARQUET_THROW_NOT_OK(msg_len.Finish(&arr_msg_len));
-  PARQUET_THROW_NOT_OK(start_time_us.Finish(&arr_start_time_us));
-  PARQUET_THROW_NOT_OK(recv_time_us.Finish(&arr_recv_time_us));
-  PARQUET_THROW_NOT_OK(start_cpu_us.Finish(&arr_start_cpu_us));
-  PARQUET_THROW_NOT_OK(end_time_us.Finish(&arr_end_time_us));
-  PARQUET_THROW_NOT_OK(end_cpu_us.Finish(&arr_end_cpu_us));
+  // Column order of schema::execution().
+  for (arrow::ArrayBuilder *builder : std::initializer_list<arrow::ArrayBuilder *>{
+           &pe_id, &event, &instance_id, &ep_id, &src_pe, &msg_idx, &msg_len,
+           &start_time_us, &recv_time_us, &start_cpu_us, &end_time_us,
+           &end_cpu_us}) {
+    finish(*builder);
+  }
+  finish_papi(papi_begin_);
+  finish_papi(papi_end_);
+  finish(wall_duration_us);
+  finish(cpu_duration_us);
+  finish(queue_wait_us);
+  finish_papi(papi_delta_);
 
-  PARQUET_THROW_NOT_OK(papi_begin_0.Finish(&arr_pb0));
-  PARQUET_THROW_NOT_OK(papi_begin_1.Finish(&arr_pb1));
-  PARQUET_THROW_NOT_OK(papi_begin_2.Finish(&arr_pb2));
-  PARQUET_THROW_NOT_OK(papi_begin_3.Finish(&arr_pb3));
-  PARQUET_THROW_NOT_OK(papi_begin_4.Finish(&arr_pb4));
-  PARQUET_THROW_NOT_OK(papi_begin_5.Finish(&arr_pb5));
-
-  PARQUET_THROW_NOT_OK(papi_end_0.Finish(&arr_pe0));
-  PARQUET_THROW_NOT_OK(papi_end_1.Finish(&arr_pe1));
-  PARQUET_THROW_NOT_OK(papi_end_2.Finish(&arr_pe2));
-  PARQUET_THROW_NOT_OK(papi_end_3.Finish(&arr_pe3));
-  PARQUET_THROW_NOT_OK(papi_end_4.Finish(&arr_pe4));
-  PARQUET_THROW_NOT_OK(papi_end_5.Finish(&arr_pe5));
-
-  PARQUET_THROW_NOT_OK(wall_duration_us.Finish(&arr_wall));
-  PARQUET_THROW_NOT_OK(cpu_duration_us.Finish(&arr_cpu));
-  PARQUET_THROW_NOT_OK(queue_wait_us.Finish(&arr_queue));
-
-  PARQUET_THROW_NOT_OK(papi_delta_0.Finish(&arr_pd0));
-  PARQUET_THROW_NOT_OK(papi_delta_1.Finish(&arr_pd1));
-  PARQUET_THROW_NOT_OK(papi_delta_2.Finish(&arr_pd2));
-  PARQUET_THROW_NOT_OK(papi_delta_3.Finish(&arr_pd3));
-  PARQUET_THROW_NOT_OK(papi_delta_4.Finish(&arr_pd4));
-  PARQUET_THROW_NOT_OK(papi_delta_5.Finish(&arr_pd5));
-
-  std::vector<std::shared_ptr<arrow::Array>> arrays = {
-      arr_pe_id,        arr_event,        arr_instance_id, arr_ep_id,
-      arr_src_pe,       arr_msg_idx,      arr_msg_len,     arr_start_time_us,
-      arr_recv_time_us, arr_start_cpu_us, arr_end_time_us, arr_end_cpu_us,
-      arr_pb0,          arr_pb1,          arr_pb2,         arr_pb3,
-      arr_pb4,          arr_pb5,          arr_pe0,         arr_pe1,
-      arr_pe2,          arr_pe3,          arr_pe4,         arr_pe5,
-      arr_wall,         arr_cpu,          arr_queue,       arr_pd0,
-      arr_pd1,          arr_pd2,          arr_pd3,         arr_pd4,
-      arr_pd5};
-
-  auto batch = arrow::RecordBatch::Make(schema_, arr_pe_id->length(), arrays);
+  auto batch = arrow::RecordBatch::Make(schema_, rows, arrays);
   writer_.WriteBatch(batch);
+  ReserveBatch();
 }
 
 IdleIntervalBuilder::IdleIntervalBuilder(ParquetWriter &writer)

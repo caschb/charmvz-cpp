@@ -3,6 +3,7 @@
 #include "parquet_writer.h"
 #include "utils/log_entry.h"
 #include <arrow/api.h>
+#include <array>
 #include <memory>
 
 namespace charmvz::builders {
@@ -40,27 +41,18 @@ private:
   arrow::Int64Builder start_cpu_us;
   arrow::Int64Builder end_time_us;
   arrow::Int64Builder end_cpu_us;
-  arrow::Int64Builder papi_begin_0;
-  arrow::Int64Builder papi_begin_1;
-  arrow::Int64Builder papi_begin_2;
-  arrow::Int64Builder papi_begin_3;
-  arrow::Int64Builder papi_begin_4;
-  arrow::Int64Builder papi_begin_5;
-  arrow::Int64Builder papi_end_0;
-  arrow::Int64Builder papi_end_1;
-  arrow::Int64Builder papi_end_2;
-  arrow::Int64Builder papi_end_3;
-  arrow::Int64Builder papi_end_4;
-  arrow::Int64Builder papi_end_5;
   arrow::Int64Builder wall_duration_us;
   arrow::Int64Builder cpu_duration_us;
   arrow::Int64Builder queue_wait_us;
-  arrow::Int64Builder papi_delta_0;
-  arrow::Int64Builder papi_delta_1;
-  arrow::Int64Builder papi_delta_2;
-  arrow::Int64Builder papi_delta_3;
-  arrow::Int64Builder papi_delta_4;
-  arrow::Int64Builder papi_delta_5;
+  // Only the first total_papi_events_ builders of each array receive rows.
+  // The remaining columns are written as all-null arrays made at Flush.
+  std::array<arrow::Int64Builder, NUMPAPIEVENTS> papi_begin_;
+  std::array<arrow::Int64Builder, NUMPAPIEVENTS> papi_end_;
+  std::array<arrow::Int64Builder, NUMPAPIEVENTS> papi_delta_;
+
+  // Append writes without capacity checks, so every builder must hold room
+  // for a full row group before the first row of a batch.
+  void ReserveBatch();
 };
 
 class IdleIntervalBuilder {

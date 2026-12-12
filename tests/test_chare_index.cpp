@@ -179,3 +179,41 @@ TEST_CASE("An entry method absent from the STS aborts the conversion",
                        end_processing(99, 1));
   CHECK_THROWS(run(trace));
 }
+
+TEST_CASE("PAPI counters fill only the columns the STS declares",
+          "[log_parser]") {
+  // Two declared counters: columns 0 and 1 carry values, 2..5 stay NULL. The
+  // second execution has no END, so only its begin counters are known.
+  TempTrace trace("PROJECTIONS_ID \n"
+                  "VERSION 11.0\n"
+                  "PROCESSORS 1\n"
+                  "TOTAL_CHARES 1\n"
+                  "CHARE 0 \"AGroup\" -1\n"
+                  "ENTRY CHARE 10 \"gmethod()\" 0 0\n"
+                  "TOTAL_EVENTS 0\n"
+                  "TOTAL_STATS 0\n"
+                  "TOTAL_PAPI_EVENTS 2\n"
+                  "PAPI_EVENT 0 PAPI_TOT_CYC\n"
+                  "PAPI_EVENT 1 PAPI_TOT_INS\n"
+                  "END\n");
+  trace.add_log(0, "6 0\n"
+                   "2 0 10 1000 1 0 64 900 0 0 0 0 50 100 200\n"
+                   "3 0 10 1200 1 0 64 80 130 270\n"
+                   "2 0 10 2000 2 0 64 1900 0 0 0 0 90 300 400\n"
+                   "7 2500\n");
+  run(trace);
+
+  ParquetTable exec(trace.out_dir() + "/execution.parquet");
+  REQUIRE(exec.rows() == 2);
+  using Column = std::vector<std::optional<int64_t>>;
+  CHECK(exec.ints("papi_begin_0") == Column{100, 300});
+  CHECK(exec.ints("papi_begin_1") == Column{200, 400});
+  CHECK(exec.ints("papi_end_0") == Column{130, std::nullopt});
+  CHECK(exec.ints("papi_end_1") == Column{270, std::nullopt});
+  CHECK(exec.ints("papi_delta_0") == Column{30, std::nullopt});
+  CHECK(exec.ints("papi_delta_1") == Column{70, std::nullopt});
+  for (const char *absent : {"papi_begin_2", "papi_end_5", "papi_delta_3"}) {
+    CHECK(exec.ints(absent) == Column{std::nullopt, std::nullopt});
+  }
+  CHECK(exec.ints("wall_duration_us") == Column{200, std::nullopt});
+}
