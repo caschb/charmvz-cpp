@@ -59,6 +59,11 @@ private:
   static constexpr std::size_t kBlockBytes = std::size_t{1} << 20;
   static constexpr std::size_t kQueuedBlocks = 4;
 
+  // TODO: fail on a truncated gzip log. A stream that ends before the gzip
+  // trailer reaches this loop as a plain end of input, so a log cut short (for
+  // example by an interrupted copy) is converted into tables with fewer rows
+  // and only the parser's warnings about unfinished records. Seen on
+  // 2026-12-12 with two truncated ChaNGa logs; `gzip -t` rejects both.
   void fill() {
     try {
       while (true) {
