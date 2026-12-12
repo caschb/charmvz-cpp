@@ -242,3 +242,24 @@ TEST_CASE("An unwritable spill root is refused before any parsing",
   CHECK_FALSE(std::filesystem::exists(trace.out_dir() + "/execution.parquet"));
   std::filesystem::permissions(root.path, std::filesystem::perms::owner_all);
 }
+
+TEST_CASE("parallel_sort orders what std::sort does", "[spill]") {
+  // Large enough to be partitioned at every level, with long sorted stretches
+  // (as Stage 2 produces log by log) and many repeated keys.
+  std::vector<std::pair<int32_t, int32_t>> records;
+  uint32_t state = 12345;
+  for (int32_t i = 0; i < 600000; ++i) {
+    state = state * 1664525u + 1013904223u;
+    const int32_t key = i < 300000 ? i / 7 : static_cast<int32_t>(state >> 12);
+    records.emplace_back(key, static_cast<int32_t>(state & 0xff));
+  }
+  auto expected = records;
+  std::sort(expected.begin(), expected.end());
+
+  charmvz::parallel_sort(records.begin(), records.end(), std::less<>{}, 3);
+  CHECK(records == expected);
+
+  std::vector<std::pair<int32_t, int32_t>> equal(200000, {4, 2});
+  charmvz::parallel_sort(equal.begin(), equal.end(), std::less<>{}, 2);
+  CHECK(equal == std::vector<std::pair<int32_t, int32_t>>(200000, {4, 2}));
+}

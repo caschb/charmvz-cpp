@@ -8,12 +8,14 @@
 // consumers see the same stream either way.
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -300,6 +302,38 @@ private:
   std::vector<std::size_t> heap_;
 };
 
+// std::sort's result for a total order, computed on up to 2^depth threads.
+// The range is partitioned around a sampled pivot and the two sides are sorted
+// independently, so unlike a merge of sorted chunks it needs no second buffer:
+// the receiver records of a large trace are several GiB.
+template <class It, class Less>
+void parallel_sort(It first, It last, Less less, int depth) {
+  const auto count = last - first;
+  if (depth <= 0 || count < (1 << 16)) {
+    std::sort(first, last, less);
+    return;
+  }
+  // The median of evenly spaced samples: Stage 2 pushes records log by log,
+  // so the input is far from random and its ends are poor pivots.
+  constexpr int kSamples = 63;
+  std::array<It, kSamples> samples;
+  for (int i = 0; i < kSamples; ++i)
+    samples[i] = first + (count / kSamples) * i;
+  std::nth_element(samples.begin(), samples.begin() + kSamples / 2,
+                   samples.end(),
+                   [&](It a, It b) { return less(*a, *b); });
+  const auto pivot = *samples[kSamples / 2];
+  const It split = std::partition(
+      first, last, [&](const auto &record) { return less(record, pivot); });
+  if (split == first || split == last) {
+    std::sort(first, last, less);
+    return;
+  }
+  std::thread left([=] { parallel_sort(first, split, less, depth - 1); });
+  parallel_sort(split, last, less, depth - 1);
+  left.join();
+}
+
 // Collects records in any order and hands them back sorted by `Less`, which
 // must be a total order on everything the consumer observes: the output is
 // then the same however the input was split into runs.
@@ -352,7 +386,7 @@ public:
   void presort() {
     if (!runs_.empty() || sorted_)
       return;
-    std::sort(buffer_.begin(), buffer_.end(), Less{});
+    parallel_sort(buffer_.begin(), buffer_.end(), Less{}, kPresortDepth);
     sorted_ = true;
   }
 
@@ -410,6 +444,9 @@ private:
     ++stats_->runs_written;
     return path;
   }
+
+  // Four threads per sorter. Stage 3 presorts its three sorters at once.
+  static constexpr int kPresortDepth = 2;
 
   std::vector<T> buffer_;
   std::size_t heap_bytes_ = 0;
